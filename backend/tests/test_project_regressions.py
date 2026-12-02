@@ -7,11 +7,11 @@ from fastapi.testclient import TestClient
 
 from backend.config import settings
 from backend.models.database import ResearchJob
-from backend.models.schemas import AuditResult, Citation, CitationStatus, EvidenceRecord, Paper, ResearchReport
+from backend.models.schemas import AuditResult, Citation, CitationStatus, EvidenceRecord, MethodComparisonRow, Paper, ResearchDepth, ResearchReport
 from backend.security import rate_limiter, validate_research_query
 from backend.services import research_graph
 from backend.services.paper_retrieval import S2RateLimiter, get_source_status, retrieval_session, set_source_status
-from backend.services.report_validator import audit_final_report
+from backend.services.report_validator import audit_final_report, repair_final_report
 from evaluation.benchmark import _gold_labels, _match_gold_key, verify_release_gate
 
 
@@ -130,3 +130,74 @@ def test_final_audit_does_not_accept_negation_through_word_overlap(monkeypatch):
     audit, _ = audit_final_report(report, [citation])
     assert not audit.passed
     assert audit.contradicted_claims_count == 1
+
+
+def test_method_cells_are_audited_and_published_integrity_matches_conclusion():
+    from backend.services.local_llm_service import _normalize_third_person_claim
+
+    paper = Paper(
+        id="react", title="ReAct", authors=["Shunyu Yao"], publicationYear=2023,
+        journalConference="ICLR", doi="", source="arXiv", abstract="",
+    )
+    source = "The authors combine model actions and observations (e.g. interactive decision making)."
+    citation = Citation(
+        id="c1", badgeNumber=1, claim=source, status=CitationStatus.VERIFIED, paperId=paper.id,
+        paperTitle=paper.title, authors="Shunyu Yao", year=2023, page=9, passage=source,
+        highlightSentence=source, evidence_id="ev-1",
+    )
+    claim = _normalize_third_person_claim(source, citation)
+    assert claim == source
+    row = MethodComparisonRow(
+        method="ReAct", mechanism=f"{claim.rstrip('.')} [1]", citation_id="[1]", evidence_ids=["ev-1"],
+        reported_result="ReAct achieved 99.9% accuracy on GSM8K [1]", external_tools="ReAct calls a calculator",
+    )
+    report = ResearchReport(
+        executiveSummary="Research coverage is limited.", methodology="Protocol", findings=[],
+        conclusion="Citation integrity: 3/4 (75.0%).", references=[paper], method_comparison=[row],
+    )
+    before, failed = audit_final_report(report, [citation])
+    assert before.audited_claims_count == 3
+    assert {item["field"] for item in failed} == {"reported_result", "external_tools"}
+    report, _ = repair_final_report(report, failed, [citation], final_strip=True)
+    after, failures = audit_final_report(report, [citation])
+    assert not failures
+    assert after.passed and after.integrity_display == "1/1 (100.0%)"
+    result = research_graph.publish_telemetry_node({"report": report, "audit_results": [after]})
+    published = result["report"]
+    assert published is not None and published.audit_frozen
+    assert published.integrity_display in published.conclusion
+    assert "75.0%" not in published.conclusion
+    assert published.method_comparison[0].reported_result == "Not established"
+    assert published.method_comparison[0].mechanism == row.mechanism
+
+
+def test_comparison_retrieval_prioritizes_each_objective_within_paper_budget(monkeypatch):
+    from backend.services.query_planner import fallback_query_planner
+    from backend.services.ranker import rank_papers
+
+    monkeypatch.setattr("backend.services.ranker.get_reranker", lambda: type("Reranker", (), {
+        "predict": lambda self, pairs, **kwargs: [2.0] * len(pairs),
+    })())
+    question = (
+        "Compare ReAct (Reasoning + Acting), chain-of-thought prompting, and tool-augmented language models "
+        "across reported benchmarks with attention to performance and failure modes."
+    )
+    plan = fallback_query_planner(question)
+    assert len(plan["objectives"]) == 3
+    assert any(query.startswith("Toolformer") for query in plan["queries"][:3])
+
+    def make_paper(index, title, cites):
+        return Paper(
+            id=f"source-{index}", title=title, authors=[], publicationYear=2023,
+            journalConference="", doi="", source="arXiv", citationCount=cites,
+            abstract="We present results for the method on several public language reasoning benchmarks.",
+        )
+
+    papers = [
+        make_paper(0, "ReAct: Synergizing Reasoning and Acting in Language Models", 15000),
+        make_paper(1, "Chain-of-Thought Prompting Elicits Reasoning in Large Language Models", 40000),
+        make_paper(2, "Toolformer: Language Models Can Teach Themselves to Use Tools", 50),
+    ] + [make_paper(i, f"ReAct and Chain-of-Thought Prompting on benchmark {i}", 10000) for i in range(3, 15)]
+    ranked = rank_papers(question, papers, depth=ResearchDepth.QUICK, objectives=plan["objectives"])
+    assert len(ranked) == settings.DEPTH_COUNTS["Quick"]
+    assert any(paper.title.startswith("Toolformer") for paper in ranked)

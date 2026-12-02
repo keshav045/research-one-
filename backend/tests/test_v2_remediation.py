@@ -327,6 +327,13 @@ def test_case5_numerical_dataset_unit_and_author_checks():
 async def test_case6_post_generation_audit_and_bounded_repair(monkeypatch):
     paper = _make_sample_paper("paper-1", authors=["Jason Wei", "Xuezhi Wang"])
     passage_text = "Chain-of-Thought prompting improves multi-step arithmetic reasoning on GSM8K reaching 78.4% accuracy."
+    # This test exercises repair routing. Keep the paraphrase verdict independent of local model weights.
+    monkeypatch.setattr("backend.services.report_validator.verify_claim_against_premise", lambda claim, passage: {
+        "verdict": "verified" if claim.startswith("The authors improve") and passage == passage_text else "unsupported",
+        "nli_label": "neutral",
+        "entailment_score": 0.0,
+        "reasoning": "Test fixture grounding verdict",
+    })
     cit = Citation(
         id="cite-1",
         badgeNumber=1,

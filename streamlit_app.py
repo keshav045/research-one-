@@ -722,7 +722,10 @@ with tab_research:
     )
 
     # Question Input
-    default_question = "Compare ReAct (Reasoning + Acting), Chain-of-Thought prompting, and tool-augmented"
+    default_question = (
+        "Compare ReAct (Reasoning + Acting), chain-of-thought prompting, and tool-augmented language models "
+        "across reported benchmarks with attention to performance and failure modes."
+    )
     question_input = st.text_area(
         "Research Question",
         value=st.session_state.get("prefill_question", default_question),

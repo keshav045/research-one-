@@ -37,7 +37,7 @@ from ..models.schemas import (
     ResearchReport,
 )
 from .nli_verifier import extract_structured_evidence_fields, verify_answer_sentences
-from .text_utils import split_into_sentences
+from .text_utils import BROKEN_ABBREVIATION, split_into_sentences
 
 logger = logging.getLogger(__name__)
 
@@ -309,7 +309,7 @@ def _clean_malformed_sentence(text: str) -> str:
     """Repair or trim broken sentence endings such as '(e.g [2].' cleanly."""
     if not text:
         return ""
-    s = re.sub(r"\(\s*(?:e\.g|i\.e)\.?\s*(?=\[\d+\]|\.|$)", "", text, flags=re.IGNORECASE)
+    s = BROKEN_ABBREVIATION.sub("", text)
     s = re.sub(r"\s+([.,;:!?])", r"\1", s)
     return re.sub(r"\s+", " ", s).strip()
 
@@ -430,7 +430,9 @@ async def generate_plain_answer(
         "1. Use ONLY the given verified source facts. Add NO new facts, dates, names, numbers, or unverified claims.\n"
         "2. Preserve the bracketed citation markers [n] directly adjacent to each asserted fact.\n"
         "3. Output PLAIN TEXT ONLY in third person. Do not output markdown titles, lists, or JSON.\n"
-        "4. Author Consistency: When referring to authors by name in prose (e.g. 'Vaswani et al.', 'Wei et al.'), ensure the named authors match the specific paper cited by [n]."
+        "4. Match named authors to the cited paper.\n"
+        "5. Report comparisons only for the specific task and conditions in the evidence. "
+        "State gaps when a requested method lacks comparable evidence. Avoid declaring an overall winner."
     )
 
     provider_used = "none"
@@ -494,7 +496,7 @@ def build_methodology_from_stats(
         anchor_line,
         f"- **Full-Text Passage Extraction**: Extracted and indexed {total_passages} passages via PyMuPDF (full-text) with abstract metadata fallback.",
         "- **Hybrid Retrieval & NLI Verification**: Evaluated candidate assertions via Dense + BM25 + RRF + MS-MARCO reranking, DeBERTa NLI, and deterministic numerical checks.",
-        f"- **Post-Generation Audit & Citation Integrity**: Final claims were audited against source passages, yielding {integrity_display} citation integrity.",
+        f"- **Writer-stage check**: {integrity_display} of draft answer claims passed before final report assembly.",
     ]
     return "\n".join(lines)
 
@@ -527,25 +529,12 @@ def build_limitations_from_stats(
         limits.append(f"Full-text PDF for anchor paper '{anchor_paper.title}' was inaccessible; analysis was restricted to abstract text.")
     if debug_info and int(debug_info.get("full_text_papers", 0)) == 0 and int(debug_info.get("relevant_papers", 0)) > 0:
         limits.append("No full-text PDFs could be parsed in this run; all claims are abstract-supported only (full-text unverified).")
-    if integrity is None:
-        limits.append("Citation integrity is N/A because 0 eligible verified claim sentences were produced.")
-    elif integrity < 0.80:
-        n_citations_in_debug = (debug_info or {}).get("n_citations", -1)
-        if n_citations_in_debug == 0 or n_citations_in_debug == -1:
-            limits.append(
-                f"Synthesis stage failure: The report text contains no inline citation markers [n]. "
-                f"The evidence pipeline ran ({len(removed_sentences)} sentences audited) but the LLM "
-                f"did not attach citations to its output. Citation integrity cannot be measured."
-            )
-        else:
-            limits.append(
-                f"Citation integrity ({integrity:.1%}) is below the 80% threshold; "
-                f"{len(removed_sentences)} unsupported sentence(s) were pruned by NLI audit."
-            )
+    if removed_sentences:
+        limits.append(f"The writer-stage evidence check removed {len(removed_sentences)} draft answer sentence(s).")
     from .paper_retrieval import get_source_status, summarize_source_status
-    status = get_source_status()
+    status = (debug_info or {}).get("source_status") or get_source_status()
     if any(s in ("RATE_LIMITED", "ERROR", "PARTIAL") for s in status.values()):
-        limits.append(f"Academic source status: {summarize_source_status()}.")
+        limits.append(f"Academic source status: {summarize_source_status(status)}.")
     if not limits:
         limits.append("Findings are bounded by the open-access academic literature retrieved during the research session.")
     return limits
@@ -583,113 +572,60 @@ def build_method_comparison(
 
     rows: list[MethodComparisonRow] = []
     targets = objectives if objectives else [{"objective_id": "obj-1", "label": "Primary Evaluated Method"}]
-    ev_by_id = {getattr(e, "claim_id", ""): e for e in (evidence_records or [])}
+    ev_by_id = {getattr(e, "claim_id", ""): e for e in evidence_records}
+    citation_pool = [c for c in citations if c.status == CitationStatus.VERIFIED and c.paperId in ref_index]
 
     for obj in targets:
-        oid = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", "obj-1")
-        label = obj.get("label") if isinstance(obj, dict) else getattr(obj, "label", "Method")
-        obj_cites = [c for c in citations if getattr(c, "objective_id", None) == oid]
-        if not obj_cites:
-            tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9]{3,}", label)]
-            obj_cites = [
-                c for c in citations
-                if any(t in f"{c.claim} {c.paperTitle}".lower() for t in tokens)
-            ]
+        oid = obj.get("objective_id") if isinstance(obj, dict) else obj.objective_id
+        label = obj.get("label") if isinstance(obj, dict) else obj.label
+        obj_cites = [c for c in citation_pool if c.objective_id == oid]
+        if len(targets) == 1 and not obj_cites:
+            obj_cites = [c for c in citation_pool if not c.objective_id]
 
-        if not obj_cites:
-            rows.append(
-                MethodComparisonRow(
-                    objective_id=oid,
-                    method=label,
-                    mechanism="Not established in retrieved evidence",
-                    benchmark="Not established",
-                    dataset="Not established",
-                    reported_result="No verified empirical evidence retrieved",
-                    external_tools="Not established",
-                    failure_modes="Not established",
-                    experimental_conditions="Not established",
-                    limitations="No supporting claims verified for this objective.",
-                    source_type="none",
-                )
+        row = MethodComparisonRow(objective_id=oid, method=label, source_type="none", attribution="")
+        used: dict[str, Citation] = {}
+        for c in obj_cites:
+            text = _normalize_third_person_claim(c.claim, c).rstrip(".")
+            if not text:
+                continue
+            low = text.lower()
+            badge = f"[{ref_index[c.paperId]}]"
+            tagged = f"{text} {badge}"
+            categories = (
+                ("failure_modes", r"\b(?:failures?|errors?|hallucinations?|sensitivity|limitations?|brittle)\b"),
+                ("external_tools", r"\b(?:external (?:tools?|knowledge bases?|apis?)|search engine|calculator|tool calls?|api calls?)\b"),
+                ("reported_result", r"\b(?:outperform\w*|accuracy|f1|success rate|state of the art|improv\w*)\b|\d\s*%"),
+                ("mechanism", r"\b(?:propos\w*|mechanism|combin\w*|integrat\w*|alternat\w*|augment\w*|interleav\w*)\b"),
+                ("experimental_conditions", r"\b(?:datasets?|benchmarks?|baselines?|evaluat\w*|experiments?)\b"),
             )
-            continue
+            for field, pattern in categories:
+                if re.search(pattern, low):
+                    if getattr(row, field) == "Not established":
+                        setattr(row, field, tagged)
+                        used[c.id] = c
+                    break
 
-        mechanisms: list[str] = []
-        perf: list[str] = []
-        tools: list[str] = []
-        failures: list[str] = []
-        conds: list[str] = []
-        datasets: list[str] = []
-        models_seen: list[str] = []
-        baselines_seen: list[str] = []
-        badge_nums: list[int] = []
-        ev_ids: list[str] = []
-        src_types: set[str] = set()
+            ev = ev_by_id.get(c.evidence_id)
+            dataset = getattr(ev, "dataset", None) or extract_structured_evidence_fields(text).get("dataset")
+            if dataset and row.dataset == "Not established":
+                row.benchmark = row.dataset = f"{dataset} {badge}"
+                used[c.id] = c
+            for field in ("model", "baseline"):
+                value = getattr(ev, field, None)
+                if value and getattr(row, field) == "Not established":
+                    setattr(row, field, f"{value} {badge}")
+                    used[c.id] = c
 
-        for c in obj_cites[:5]:
-            r_num = ref_index.get(c.paperId, getattr(c, "badgeNumber", 1))
-            if r_num not in badge_nums:
-                badge_nums.append(r_num)
-            src_types.add(getattr(c, "source_type", "full_text"))
-            ev_id = getattr(c, "evidence_id", None)
-            if ev_id:
-                ev_ids.append(ev_id)
-            ev = ev_by_id.get(ev_id or "")
-            ds = getattr(ev, "dataset", None) if ev else None
-            if not ds:
-                ds = extract_structured_evidence_fields(c.claim).get("dataset")
-            if ds and ds not in datasets:
-                datasets.append(ds)
-            if ev and getattr(ev, "model", None) and ev.model not in models_seen:
-                models_seen.append(str(ev.model))
-            if ev and getattr(ev, "baseline", None) and ev.baseline not in baselines_seen:
-                baselines_seen.append(str(ev.baseline))
-
-            txt = _normalize_third_person_claim(c.claim, c).rstrip(".")
-            low = txt.lower()
-            tagged = f"{txt} [{r_num}]"
-            if any(w in low for w in ("tool", "api", "search", "python", "calculator", "retriev", "action")):
-                tools.append(tagged)
-            if any(w in low for w in ("fail", "limitation", "error", "hallucin", "degrad", "sensitive", "overhead", "latency", "cost")):
-                failures.append(tagged)
-            if any(w in low for w in ("dataset", "benchmark", "split", "prompt", "shot", "evaluat", "task", "experiment")):
-                conds.append(tagged)
-            if re.search(r"\d+(?:\.\d+)?%|\boutperform|\baccuracy|\bf1\b|\bscore|\bimprov", low):
-                perf.append(tagged)
-            else:
-                mechanisms.append(tagged)
-
-        src_kind = (
-            "full_text"
-            if src_types == {"full_text"}
-            else "abstract_only"
-            if src_types == {"abstract_only"}
-            else "mixed"
-        )
-        rows.append(
-            MethodComparisonRow(
-                objective_id=oid,
-                method=label,
-                mechanism="; ".join(mechanisms[:2]) if mechanisms else (perf[0] if perf else "Not established"),
-                benchmark=", ".join(datasets) if datasets else "Benchmark scope varies / not uniform",
-                dataset=", ".join(datasets) if datasets else "Not established",
-                model=", ".join(models_seen) if models_seen else "Not established",
-                baseline=", ".join(baselines_seen) if baselines_seen else "Not established",
-                reported_result="; ".join(perf[:2]) if perf else "Not established in retrieved evidence",
-                external_tools="; ".join(tools[:2]) if tools else "Not established",
-                failure_modes="; ".join(failures[:2]) if failures else "Not established",
-                experimental_conditions="; ".join(conds[:2]) if conds else "Not established",
-                limitations=(
-                    "Supported only by abstract metadata (full-text unverified)."
-                    if src_kind == "abstract_only"
-                    else "Cross-paper benchmark alignment depends on shared experimental setup."
-                ),
-                citation_id=", ".join(f"[{b}]" for b in badge_nums),
-                evidence_ids=ev_ids,
-                source_type=src_kind,
-                attribution="Author-reported",
-            )
-        )
+        if used:
+            source_types = {c.source_type for c in used.values()}
+            row.source_type = next(iter(source_types)) if len(source_types) == 1 else "mixed"
+            row.citation_id = ", ".join(dict.fromkeys(f"[{ref_index[c.paperId]}]" for c in used.values()))
+            row.evidence_ids = list(dict.fromkeys(c.evidence_id for c in used.values() if c.evidence_id))
+            row.attribution = "Author-reported"
+        elif not obj_cites:
+            row.reported_result = "No verified empirical evidence retrieved"
+            row.limitations = "No supporting claims verified for this objective."
+        rows.append(row)
     return rows
 
 
@@ -705,13 +641,18 @@ def build_evidence_appendix(
     entries: list[EvidenceAppendixEntry] = []
 
     for c in citations:
-        r_num = ref_index.get(c.paperId, getattr(c, "badgeNumber", 1))
+        if c.status != CitationStatus.VERIFIED or c.paperId not in ref_index:
+            continue
+        r_num = ref_index[c.paperId]
         ev = ev_by_id.get(getattr(c, "evidence_id", None) or "")
         src_type = getattr(ev, "source_type", None) or getattr(c, "source_type", "full_text")
         page_num = getattr(ev, "page", None) if ev else (getattr(c, "page", None) if getattr(c, "page", 0) > 0 else None)
-        page_scope = f"Page {page_num}" if (src_type == "full_text" and page_num) else "Abstract (Full-text unverified)"
+        page_scope = "Abstract (Full-text unverified)"
+        if src_type == "full_text":
+            page_scope = f"Page {page_num}" if page_num else "Full text (page unavailable)"
         p_obj = paper_map.get(c.paperId)
         canon_pid = (getattr(p_obj, "canonical_id", None) if p_obj else None) or c.paperId
+        nli_label = ev.nli_label if ev else None
 
         entries.append(
             EvidenceAppendixEntry(
@@ -722,8 +663,10 @@ def build_evidence_appendix(
                 paper_title=c.paperTitle,
                 page_or_source=page_scope,
                 quote=(getattr(ev, "exact_quote", None) if ev else None) or c.highlightSentence or c.claim,
-                verdict=(getattr(ev, "nli_label", None) if ev else None) or "verified",
-                entailment_score=round(float(getattr(c, "entailmentScore", 0.0) or 0.0), 3),
+                verdict="verified",
+                nli_label=nli_label,
+                verification_basis=("Verbatim source match" if nli_label and nli_label != "entails" else None),
+                entailment_score=c.entailmentScore if nli_label in (None, "entails") else None,
                 numerical_check=(getattr(ev, "numerical_check", None) if ev else None) or "not_applicable",
             )
         )
@@ -805,11 +748,13 @@ async def synthesize_report(
         elif anchor_paper:
             uncertainty_note = f"Source paper selection is marked uncertain for '{anchor_paper.title}'."
 
+    paper_ids = {paper.id for paper in papers}
+    citations = [c for c in citations if c.status == CitationStatus.VERIFIED and c.paperId in paper_ids]
     cited_references, sources_consulted = build_references_separated(papers, citations)
-    references = cited_references if cited_references else build_references_from_citations(papers, citations)
+    references = cited_references
     ref_index = {p.id: idx + 1 for idx, p in enumerate(references)}
     for c in citations:
-        c.badgeNumber = ref_index.get(c.paperId, 1)
+        c.badgeNumber = ref_index[c.paperId]
     comparison_table = build_comparison_table(papers, citations)
 
     dbg = debug_info or {}
@@ -978,7 +923,7 @@ async def synthesize_report(
                     facet_citations[lbl].append(c)
                     matched_facet = True
                     break
-        if not matched_facet:
+        if not matched_facet and not c_oid:
             c_text = f"{c.claim} {c.passage}".lower()
             for _, lbl in facet_entries:
                 f_words = [w.lower() for w in re.findall(r"\b\w{3,}\b", lbl)]
@@ -1105,29 +1050,11 @@ async def synthesize_report(
             continue
         exec_sents_clean.append(s)
 
-    # Ensure Executive Summary has substantive cited claims beyond just the uncited metadata first_sentence
-    has_cited_exec_sent = any(re.search(r"\[\d+\]", s) for s in exec_sents_clean)
-    if not has_cited_exec_sent and citations and writer_provider != "honest_reporting_system":
-        top_c = citations[0]
-        r_num = ref_index.get(top_c.paperId, 1)
-        raw_c = strip_internal_pdf_citations(top_c.claim).rstrip(".")
-        # Rephrase with an academic lead-in so the normalized sentence differs from the verbatim finding
-        lead_summary = f"Specifically, the primary evidence establishes that {raw_c[0].lower() + raw_c[1:] if len(raw_c) > 1 else raw_c} [{r_num}]."
-        exec_sents_clean.append(lead_summary)
-        if len(citations) > 1:
-            ver_cites_count = sum(1 for c in citations if c.status == CitationStatus.VERIFIED)
-            exec_sents_clean.append(
-                f"Across the analyzed literature, {ver_cites_count} verified empirical assertions corroborate these architectural findings [{r_num}]."
-            )
-
-    if exec_sents_clean:
-        exec_summary = " ".join(exec_sents_clean[:3])
-    else:
-        ver_cites_count = sum(1 for c in citations if c.status == CitationStatus.VERIFIED)
-        first_norm = " ".join(re.sub(r"\[\d+\]", "", first_sentence).split()).strip().lower()
-        prefix_part = f"{first_sentence} " if (first_sentence and first_norm not in findings_sentences) else ""
-        cite_tag = " [1]" if ref_count >= 1 else ""
-        exec_summary = f"{prefix_part}Synthesized {ver_cites_count} verified empirical claim(s) across {len(papers)} retrieved paper(s){cite_tag}."
+    if missing_objective_labels and len(facet_entries) > 1:
+        exec_sents_clean.insert(0, f"Research coverage is limited. Evidence was insufficient for {', '.join(missing_objective_labels)}.")
+    if not exec_sents_clean:
+        exec_sents_clean.append("Research coverage is documented in the detailed findings and limitations.")
+    exec_summary = " ".join(exec_sents_clean[:3])
     exec_summary = _clean_section_citations(exec_summary)
 
     if debug_info is not None:
@@ -1197,34 +1124,10 @@ async def synthesize_report(
                 f"Evidence spans all {len(covered_names)} planned objectives ({', '.join(covered_names)}); "
                 f"interpret cross-method comparisons strictly within their reported benchmark conditions."
             )
-    if ft_share is not None and abs_share is not None:
-        conclusion_parts.append(
-            f"Provenance breakdown: {ft_share:.1%} full-text supported vs {abs_share:.1%} abstract-only supported."
-        )
-        if abs_share > 0.0:
-            conclusion_parts.append(
-                "Claims marked abstract-only remain full-text unverified and should be confirmed against primary PDFs before deployment decisions."
-            )
-
-    full_papers_count = int(dbg.get("full_text_papers", sum(1 for p in papers if (p.passages and not getattr(p, "is_abstract_only", False)))))
-    if integrity is None:
-        conclusion_parts.append("Citation Integrity: N/A (0/0 eligible claims audited).")
-    elif integrity >= 1.0 and full_papers_count > 0 and ver_count == tot_count and writer_provider != "honest_reporting_system":
-        conclusion_parts.append(f"Citation Integrity: {integrity_display} ({integrity_def}).")
-    else:
-        conclusion_parts.append(
-            f"Citation Integrity: {integrity_display}; confidence constrained by corpus depth and provenance availability."
-        )
-
-    warning_notes = []
-    if anchor_confidence == "uncertain":
-        warning_notes.append("Anchor selection is uncertain.")
-    if removed_details:
-        warning_notes.append(f"{len(removed_details)} claim sentence(s) pruned by NLI/numerical audit.")
-
-    if warning_notes:
-        conclusion_parts.append(f"Warnings: {'; '.join(warning_notes)}")
-
+    if debug_info and debug_info.get("llm_warnings"):
+        conclusion_parts.append("Warnings: Check the limitations for details about the writer fallback.")
+    elif removed_details:
+        conclusion_parts.append("Warnings: The writer-stage check removed unsupported draft claims.")
     conclusion = " ".join(conclusion_parts)
     conclusion = _clean_section_citations(conclusion)
     limitations = [_clean_section_citations(l) for l in limitations]

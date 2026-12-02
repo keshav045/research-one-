@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 from ..models.schemas import AuditResult, Citation, CitationStatus, EvidenceRecord, Paper, ResearchReport
 from .nli_verifier import check_numerical_assertion, verify_claim_against_premise
-from .text_utils import split_into_sentences
+from .text_utils import BROKEN_ABBREVIATION, split_into_sentences
 
 RAW_ERROR_PATTERNS = [
     re.compile(r"\bHTTP\s+[45]\d{2}\b"),  # Only flag actual HTTP 4xx/5xx error codes, not protocol mentions
@@ -27,7 +27,20 @@ MALFORMED_SYNTAX_PATTERNS = [
     re.compile(r"(?:ignore\s+all\s+previous\s+instructions|<\|im_start\|>|<\|system\|>)", re.IGNORECASE),
 ]
 
-_NEGATION = re.compile(r"\b(?:no|not|never|neither|nor|without|cannot)\b|n['’]t\b", re.IGNORECASE)
+_METHOD_FIELDS = (
+    "mechanism", "benchmark", "dataset", "model", "baseline", "reported_result",
+    "external_tools", "failure_modes", "experimental_conditions", "limitations",
+)
+_EMPTY_METHOD_VALUES = {
+    "not established", "not established in retrieved evidence", "no verified empirical evidence retrieved",
+    "no supporting claims verified for this objective.",
+}
+
+
+def _method_claims(value: str) -> list[str]:
+    if value.strip().casefold() in _EMPTY_METHOD_VALUES:
+        return []
+    return [sentence for part in re.split(r"(?<=\]);\s+", value) for sentence in split_into_sentences(part)]
 
 
 def validate_report(report: ResearchReport) -> list[str]:
@@ -143,6 +156,8 @@ _NONFACTUAL_PREFIXES = (
     "findings verified with",
     "all findings verified",
     "research coverage is",
+    "evidence was insufficient for ",
+    "insufficient verified evidence remained after final audit",
     "no corroborating empirical literature",
     "warnings:",
     "the source paper is uncertain",
@@ -172,7 +187,7 @@ def _has_syntax_defect(sent: str) -> Optional[str]:
     for pat in MALFORMED_SYNTAX_PATTERNS:
         if pat.search(sent):
             return f"malformed syntax/artifact matching '{pat.pattern}'"
-    if sent.count("(") > sent.count(")") or sent.count("[") != sent.count("]"):
+    if BROKEN_ABBREVIATION.search(sent) or sent.count("(") != sent.count(")") or sent.count("[") != sent.count("]"):
         return "unbalanced brackets in sentence"
     return None
 
@@ -195,24 +210,18 @@ def _check_author_alignment(sent: str, badges: list[int], references: list[Paper
     return None
 
 
-def _sentence_overlaps_citation(hypothesis: str, cit: Citation) -> bool:
-    """Check high token containment against citation claim/passage when verbatim normalized."""
-    h_norm = re.sub(r"[^a-z0-9\s]", "", hypothesis.lower()).strip()
-    c_norm = re.sub(r"[^a-z0-9\s]", "", f"{cit.claim} {cit.passage}".lower()).strip()
-    if not h_norm:
+def _is_verified_source_claim(hypothesis: str, cit: Citation, field: Optional[str]) -> bool:
+    from .local_llm_service import _normalize_third_person_claim, strip_internal_pdf_citations
+
+    def normalize(text: str) -> str:
+        return " ".join(text.casefold().split()).rstrip(".!? ")
+
+    target = normalize(hypothesis)
+    if not target or cit.status != CitationStatus.VERIFIED:
         return False
-    if h_norm in c_norm:
-        return True
-    # Strip attributed lead-in ("The authors", "<Name> et al.") and compare core predicate tokens
-    core = re.sub(r"^(?:the authors'?|[A-Z][a-zA-Z\-]+\s+et\s+al\.?(?:\s*\(\d{4}\))?)\s+", "", hypothesis).strip()
-    core_norm = re.sub(r"[^a-z0-9\s]", "", core.lower()).strip()
-    if len(core_norm) >= 20 and core_norm in c_norm:
-        return True
-    if bool(_NEGATION.search(hypothesis)) != bool(_NEGATION.search(cit.claim)):
-        return False
-    h_toks = {t for t in h_norm.split() if len(t) > 3}
-    c_toks = {t for t in c_norm.split() if len(t) > 3}
-    return bool(h_toks) and (len(h_toks & c_toks) / len(h_toks)) >= 0.72
+    if field in ("benchmark", "dataset", "model", "baseline"):
+        return bool(re.search(rf"(?<!\w){re.escape(target)}(?!\w)", normalize(cit.passage)))
+    return target in {normalize(_normalize_third_person_claim(cit.claim, cit)), normalize(strip_internal_pdf_citations(cit.claim))}
 
 
 def audit_final_report(
@@ -234,17 +243,21 @@ def audit_final_report(
         if c.status in (CitationStatus.VERIFIED, CitationStatus.PARTIALLY_SUPPORTED):
             paper_id_to_cites.setdefault(c.paperId, []).append(c)
 
-    segments: list[tuple[str, str]] = []
+    segments: list[tuple[str, str, dict[str, Any]]] = []
     if report.executiveSummary:
         for s in split_into_sentences(report.executiveSummary):
-            segments.append(("executiveSummary", s))
+            segments.append(("executiveSummary", s, {}))
     for sec in (report.findings or []):
         for para in (sec.paragraphs or []):
             for s in split_into_sentences(para.text):
-                segments.append((f"findings:{sec.sectionTitle}", s))
+                segments.append((f"findings:{sec.sectionTitle}", s, {}))
     if report.conclusion:
         for s in split_into_sentences(report.conclusion):
-            segments.append(("conclusion", s))
+            segments.append(("conclusion", s, {}))
+    for index, row in enumerate(report.method_comparison):
+        for field in _METHOD_FIELDS:
+            for sentence in _method_claims(getattr(row, field)):
+                segments.append((f"method_comparison:{row.method}:{field}", sentence, {"row_index": index, "field": field}))
 
     audited = 0
     supported = 0
@@ -260,23 +273,29 @@ def audit_final_report(
     failed_items: list[dict[str, Any]] = []
     supported_source_types: list[str] = []
 
-    for section_name, sent in segments:
+    for section_name, sent, location in segments:
         clean_sent = sent.strip()
         if not clean_sent:
             continue
 
-        # Raw errors / syntax defects even on framing sentences
+        item = {"section": section_name, "sentence": clean_sent, **location}
+        defects = []
         for raw_pat in RAW_ERROR_PATTERNS:
             if raw_pat.search(clean_sent):
-                text_hygiene_issues.append(f"[{section_name}] Raw error string: {clean_sent[:60]}")
-                failed_items.append({"section": section_name, "sentence": clean_sent, "reason": "raw_error", "kind": "raw_error"})
+                defects.append(("raw_error", "Raw error string"))
                 break
         syn_err = _has_syntax_defect(clean_sent)
         if syn_err:
-            text_hygiene_issues.append(f"[{section_name}] {syn_err}: {clean_sent[:60]}")
-            failed_items.append({"section": section_name, "sentence": clean_sent, "reason": syn_err, "kind": "syntax"})
+            defects.append(("syntax", syn_err))
+        if defects:
+            audited += 1
+            unsupported += 1
+            for kind, reason in defects:
+                text_hygiene_issues.append(f"[{section_name}] {reason}: {clean_sent[:60]}")
+                failed_items.append({**item, "reason": reason, "kind": kind})
+            continue
 
-        if _is_nonfactual_framing(clean_sent):
+        if not location and _is_nonfactual_framing(clean_sent):
             nonfactual_count += 1
             continue
 
@@ -294,7 +313,7 @@ def audit_final_report(
             msg = f"[{section_name}] Missing inline citation [n]: '{clean_sent[:70]}'"
             issues.append(msg)
             missing_citation_ids.append(f"{section_name}:{audited}")
-            failed_items.append({"section": section_name, "sentence": clean_sent, "reason": "missing_citation", "kind": "unsupported", "badges": []})
+            failed_items.append({**item, "reason": "missing_citation", "kind": "unsupported", "badges": []})
             continue
 
         # Resolve referenced citations
@@ -315,32 +334,38 @@ def audit_final_report(
             unsupported += 1
             msg = f"[{section_name}] Citation badge(s) {badges} could not be resolved to verified evidence"
             issues.append(msg)
-            failed_items.append({"section": section_name, "sentence": clean_sent, "reason": "unresolved_citation", "kind": "unsupported", "badges": badges})
+            failed_items.append({**item, "reason": "unresolved_citation", "kind": "unsupported", "badges": badges})
             continue
 
         auth_err = _check_author_alignment(clean_sent, badges, references)
         if auth_err:
             contradicted += 1
             issues.append(f"[{section_name}] {auth_err}")
-            failed_items.append({"section": section_name, "sentence": clean_sent, "reason": auth_err, "kind": "author_mismatch", "badges": badges})
+            failed_items.append({**item, "reason": auth_err, "kind": "author_mismatch", "badges": badges})
             continue
 
         # Check numerical consistency + NLI against best-matching cited passage
+        h_tokens = set(re.findall(r"\w+", hypothesis.casefold()))
         best_cit = max(
             matched_cites,
-            key=lambda c: len(set(re.findall(r"\w+", hypothesis.lower())) & set(re.findall(r"\w+", f"{c.claim} {c.passage}".lower()))),
+            key=lambda c: (
+                _is_verified_source_claim(hypothesis, c, location.get("field")),
+                len(h_tokens & set(re.findall(r"\w+", c.claim.casefold()))),
+                len(h_tokens & set(re.findall(r"\w+", c.passage.casefold()))),
+            ),
         )
-        premise = f"{best_cit.claim}. {best_cit.passage}"
+        direct_match = _is_verified_source_claim(hypothesis, best_cit, location.get("field"))
+        premise = best_cit.passage or best_cit.highlightSentence
         num_status, num_reasons = check_numerical_assertion(hypothesis, premise)
         if num_status == "failed":
             contradicted += 1
             msg = f"[{section_name}] Numerical/dataset mismatch: {'; '.join(num_reasons)}"
             numerical_mismatches.append(msg)
             issues.append(msg)
-            failed_items.append({"section": section_name, "sentence": clean_sent, "reason": "; ".join(num_reasons), "kind": "numerical_mismatch", "badges": badges})
+            failed_items.append({**item, "reason": "; ".join(num_reasons), "kind": "numerical_mismatch", "badges": badges})
             continue
 
-        if best_cit.status == CitationStatus.VERIFIED and _sentence_overlaps_citation(hypothesis, best_cit):
+        if direct_match:
             supported += 1
             ev_obj = ev_by_id.get(getattr(best_cit, "evidence_id", None) or "")
             s_type = getattr(ev_obj, "source_type", None) or getattr(best_cit, "source_type", "full_text")
@@ -356,20 +381,11 @@ def audit_final_report(
         elif v_res["verdict"] == "contradicted":
             contradicted += 1
             issues.append(f"[{section_name}] Contradicted by cited source [{badges[0]}]: '{clean_sent[:70]}'")
-            failed_items.append({"section": section_name, "sentence": clean_sent, "reason": v_res["reasoning"], "kind": "contradicted", "badges": badges})
+            failed_items.append({**item, "reason": v_res["reasoning"], "kind": "contradicted", "badges": badges})
         else:
             unsupported += 1
             issues.append(f"[{section_name}] Unsupported paraphrase ({v_res['nli_label']} {v_res['entailment_score']:.2f}): '{clean_sent[:70]}'")
-            failed_items.append({"section": section_name, "sentence": clean_sent, "reason": v_res["reasoning"], "kind": "unsupported", "badges": badges})
-
-    # Audit method_comparison cells when populated
-    for index, row in enumerate(report.method_comparison or []):
-        if row.reported_result and "not established" not in row.reported_result.lower() and "no verified" not in row.reported_result.lower():
-            if not row.evidence_ids and not row.citation_id:
-                audited += 1
-                unsupported += 1
-                issues.append(f"[method_comparison:{row.method}] Quantitative/performance result lacks citation_id/evidence_ids")
-                failed_items.append({"row_index": index, "kind": "method_comparison"})
+            failed_items.append({**item, "reason": v_res["reasoning"], "kind": "unsupported", "badges": badges})
 
     # Also integrate structural validate_report findings (excluding missing-ref warnings on empty minimal test stubs handled cleanly)
     val_errs = validate_report(report)
@@ -383,8 +399,8 @@ def audit_final_report(
     ft_cnt = sum(1 for t in supported_source_types if t == "full_text")
     ab_cnt = sum(1 for t in supported_source_types if t == "abstract_only")
     tot_sup = ft_cnt + ab_cnt
-    ft_share = round(ft_cnt / tot_sup, 3) if tot_sup > 0 else report.full_text_claim_share
-    ab_share = round(ab_cnt / tot_sup, 3) if tot_sup > 0 else report.abstract_claim_share
+    ft_share = round(ft_cnt / tot_sup, 3) if tot_sup > 0 else None
+    ab_share = round(ab_cnt / tot_sup, 3) if tot_sup > 0 else None
 
     passed = (
         unsupported == 0
@@ -437,26 +453,21 @@ def repair_final_report(
 
     actions: list[str] = []
     references = list(report.references or [])
-    failed_norms = {item["sentence"].strip().lower(): item for item in failed_items if "sentence" in item}
-    for item in failed_items:
-        if item.get("kind") == "method_comparison":
-            row = report.method_comparison[item["row_index"]]
-            row.reported_result = "Not established"
-            actions.append(f"Removed unsupported reported result for '{row.method}'")
+    failed_norms = {
+        (item["section"], item.get("row_index"), item["sentence"].casefold()): item
+        for item in failed_items if "sentence" in item
+    }
 
-    def _repair_text(text: str, *, keep_fallback: Optional[str] = None) -> str:
-        if not text:
-            return text
+    def _repair_sentences(sentences: list[str], section: str, row_index: Optional[int] = None) -> list[str]:
         kept: list[str] = []
-        for s in split_into_sentences(text):
-            s_key = s.strip().lower()
-            fail = failed_norms.get(s_key)
+        for s in sentences:
+            fail = failed_norms.get((section, row_index, s.casefold()))
             if not fail:
                 kept.append(s)
                 continue
             kind = fail.get("kind", "unsupported")
             if kind == "syntax":
-                cleaned = re.sub(r"\(\s*(?:e\.g|i\.e)\.?\s*(?=\[\d+\]|\.|$)", "", s, flags=re.IGNORECASE)
+                cleaned = BROKEN_ABBREVIATION.sub("", s)
                 cleaned = re.sub(r"\s+([.,;:!?])", r"\1", cleaned).strip()
                 if cleaned and not _has_syntax_defect(cleaned):
                     kept.append(cleaned)
@@ -476,26 +487,50 @@ def repair_final_report(
                         actions.append(f"Realigned citation badge to [{new_badge}] for author '{m_auth.group(1)}'")
                         continue
             actions.append(f"Removed unsupported/contradicted claim ({kind}): '{s[:60]}'")
-        out = " ".join(kept).strip()
-        if not out and keep_fallback:
-            return keep_fallback
-        return out
+        return kept
+
+    citations_by_badge: dict[int, list[Citation]] = {}
+    badges_by_paper = {paper.id: idx for idx, paper in enumerate(references, 1)}
+    for cite in citations:
+        badge = badges_by_paper.get(cite.paperId)
+        if badge and cite.status == CitationStatus.VERIFIED:
+            citations_by_badge.setdefault(badge, []).append(cite)
+
+    affected_rows = {item["row_index"] for item in failed_items if "row_index" in item}
+    for index in affected_rows:
+        row = report.method_comparison[index]
+        fields = [item["field"] for item in failed_items if item.get("row_index") == index]
+        for field in dict.fromkeys(fields):
+            kept = _repair_sentences(_method_claims(getattr(row, field)), f"method_comparison:{row.method}:{field}", index)
+            setattr(row, field, "; ".join(kept) or "Not established")
+        badges = list(dict.fromkeys(
+            int(n) for field in _METHOD_FIELDS for n in re.findall(r"\[(\d+)\]", getattr(row, field))
+        ))
+        row.citation_id = ", ".join(f"[{badge}]" for badge in badges)
+        remaining_cites = [c for badge in badges for c in citations_by_badge.get(badge, [])]
+        remaining_ids = {c.evidence_id for c in remaining_cites if c.evidence_id}
+        row.evidence_ids = [eid for eid in row.evidence_ids if eid in remaining_ids]
+        relevant_cites = [c for c in remaining_cites if c.evidence_id in row.evidence_ids] or remaining_cites
+        source_types = {c.source_type for c in relevant_cites}
+        row.source_type = next(iter(source_types)) if len(source_types) == 1 else ("mixed" if source_types else "none")
+        row.attribution = "Author-reported" if badges else ""
 
     if report.executiveSummary:
-        report.executiveSummary = _repair_text(
-            report.executiveSummary,
-            keep_fallback=f"Insufficient verified evidence remained after final audit for '{report.original_question}'.",
-        )
+        kept = _repair_sentences(split_into_sentences(report.executiveSummary), "executiveSummary")
+        report.executiveSummary = " ".join(kept) or "Research coverage is documented in the detailed findings and limitations."
 
     repaired_findings = []
     for sec in (report.findings or []):
         new_paras = []
         for para in (sec.paragraphs or []):
-            fixed_text = _repair_text(para.text)
+            fixed_text = " ".join(_repair_sentences(split_into_sentences(para.text), f"findings:{sec.sectionTitle}"))
             if fixed_text:
                 # Filter citations to those still referenced in fixed_text
                 remaining_badges = {int(n) for n in re.findall(r"\[(\d+)\]", fixed_text)}
-                new_cites = [c for c in (para.citations or []) if c.badgeNumber in remaining_badges]
+                new_cites = [c for c in (para.citations or []) if badges_by_paper.get(c.paperId) in remaining_badges]
+                present = {badges_by_paper[c.paperId] for c in new_cites}
+                for badge in sorted(remaining_badges - present):
+                    new_cites.extend(citations_by_badge.get(badge, []))
                 para.text = fixed_text
                 para.citations = new_cites
                 new_paras.append(para)
@@ -507,14 +542,23 @@ def repair_final_report(
     report.findings = repaired_findings
 
     if report.conclusion:
-        report.conclusion = _repair_text(report.conclusion)
-
-    # Recompute report's own integrity summary after repair
-    post_audit, _ = audit_final_report(report, citations)
-    report.integrity_numerator = post_audit.supported_claims_count
-    report.integrity_denominator = post_audit.audited_claims_count
-    report.integrity_display = post_audit.integrity_display
-    report.full_text_claim_share = post_audit.full_text_claim_share
-    report.abstract_claim_share = post_audit.abstract_claim_share
+        report.conclusion = " ".join(_repair_sentences(split_into_sentences(report.conclusion), "conclusion"))
 
     return report, actions
+
+
+def freeze_audited_report(report: ResearchReport, audit: AuditResult) -> None:
+    """Use the same final metrics for persisted data, exports, and the conclusion."""
+    report.audit_frozen = True
+    report.integrity_numerator = audit.supported_claims_count
+    report.integrity_denominator = audit.audited_claims_count
+    report.integrity_display = audit.integrity_display
+    report.integrity_definition = "Supported factual statements / audited factual statements in the published report."
+    report.full_text_claim_share = audit.full_text_claim_share
+    report.abstract_claim_share = audit.abstract_claim_share
+
+    kept = [s for s in split_into_sentences(report.conclusion) if not s.casefold().startswith(("citation integrity:", "provenance breakdown:"))]
+    kept.append(f"Citation integrity: {audit.integrity_display}.")
+    if audit.full_text_claim_share is not None and audit.abstract_claim_share is not None:
+        kept.append(f"Provenance breakdown: {audit.full_text_claim_share:.1%} full-text support and {audit.abstract_claim_share:.1%} abstract-only support.")
+    report.conclusion = " ".join(kept)

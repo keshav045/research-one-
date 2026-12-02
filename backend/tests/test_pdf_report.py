@@ -10,7 +10,7 @@ fitz = pytest.importorskip("fitz")
 from pypdf import PdfReader  # noqa: E402
 
 from backend.models.schemas import (  # noqa: E402
-    Citation, CitationStatus, ComparisonRow, Paper, ReportParagraph, ReportSection,
+    Citation, CitationStatus, ComparisonRow, EvidenceAppendixEntry, Paper, ReportParagraph, ReportSection,
     ResearchDepth, ResearchInvestigation, ResearchReport,
 )
 from backend.services.pdf_report import build_pdf_report  # noqa: E402
@@ -86,3 +86,15 @@ def test_comparison_table_columns_are_correct():
     text, _ = _pdf_text_and_draws(build_pdf_report(_investigation(SUMMARY), validate=False))
     assert "Symposium on Operating Systems Principles" in text
     assert "2023" in text and "8,884" in text
+
+
+def test_evidence_appendix_preserves_source_citations_and_explains_verbatim_verification():
+    inv = _investigation(SUMMARY)
+    inv.report.evidence_appendix = [EvidenceAppendixEntry(
+        citation="[1]", claim_id="ev-1", claim="The authors compare the results.",
+        quote="We compare the results with prior work [17].", paper_title="Example", page_or_source="Page 6",
+        verdict="verified", nli_label="neutral", verification_basis="Verbatim source match",
+    )]
+    text, _ = _pdf_text_and_draws(build_pdf_report(inv, validate=False))
+    assert "NLI=neutral; Verbatim source match" in text
+    assert "prior work [17]" in text

@@ -11,6 +11,10 @@ import re
 
 _SENTINEL = "\uE000"  # Private use unicode character
 
+BROKEN_ABBREVIATION = re.compile(
+    r"\(\s*(?:e\.g|i\.e)\.?\s*(?=(?:\[\d+\]\s*)?[.!?]?\s*$)", re.IGNORECASE
+)
+
 # Common academic & title abbreviations that end with a period
 _ABBREVIATIONS = (
     r"\b(?:"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime, timezone
+from textwrap import wrap
 
 from ..models.schemas import ResearchInvestigation
 
@@ -35,7 +36,7 @@ def _pdf_safe(text: object) -> str:
 
 def _pdf_wrap(text: str, max_w: float, fontsize: float, fontname: str = "helv") -> list[str]:
     """Greedy word-wrap measured with real font metrics. Returns finished lines."""
-    import fitz
+    import pymupdf as fitz
 
     def width(s: str) -> float:
         return fitz.get_text_length(s, fontname=fontname, fontsize=fontsize)
@@ -76,7 +77,7 @@ def _pdf_ellipsize(text: str, max_w: float, fontsize: float, fontname: str = "he
 def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes:
     """Construct an academic-quality, publication-ready PDF document using PyMuPDF."""
     try:
-        import fitz
+        import pymupdf as fitz
     except ImportError:
         return _build_pdf_report_fallback(inv, validate=validate)
 
@@ -167,34 +168,36 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
 
     def render_heading(title: str, level: int = 1):
         nonlocal y_cursor
-        check_space(34.0 if level == 1 else 26.0)
         font_size = 12.5 if level == 1 else 10.5
-        current_page.insert_text(
-            (margin, y_cursor + (13 if level == 1 else 10)),
-            _pdf_safe(title),
-            fontsize=font_size,
-            fontname="helv",
-            color=(0.06, 0.10, 0.18) if level == 1 else (0.18, 0.24, 0.36),
-        )
+        lines = _pdf_wrap(_pdf_safe(title), content_w, font_size)
+        leading = font_size + 3
+        check_space(leading * len(lines) + 24)
+        for line in lines:
+            current_page.insert_text(
+                (margin, y_cursor + font_size), line, fontsize=font_size, fontname="helv",
+                color=(0.06, 0.10, 0.18) if level == 1 else (0.18, 0.24, 0.36),
+            )
+            y_cursor += leading
         if level == 1:
             current_page.draw_line(
-                fitz.Point(margin, y_cursor + 18),
-                fitz.Point(margin + content_w, y_cursor + 18),
+                fitz.Point(margin, y_cursor + 3),
+                fitz.Point(margin + content_w, y_cursor + 3),
                 color=(0.82, 0.86, 0.92),
                 width=0.8,
             )
-            y_cursor += 28.0
+            y_cursor += 12.5
         else:
-            y_cursor += 20.0
+            y_cursor += 6.5
 
-    def render_paragraph(text: str):
+    def render_paragraph(text: str, *, preserve_source_quote: bool = False):
         """Draw each wrapped line exactly ONCE (never inside a per-word loop)."""
         nonlocal current_page, y_cursor
         text = _pdf_safe(text)
         # Never print a [N] that has no entry in the reference list.
-        n_refs = len(rep.references or [])
-        text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if 1 <= int(m.group(1)) <= n_refs else "", text)
-        text = re.sub(r"[ \t]+([.,;:])", r"\1", text)
+        if not preserve_source_quote:
+            n_refs = len(rep.references or [])
+            text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if 1 <= int(m.group(1)) <= n_refs else "", text)
+            text = re.sub(r"[ \t]+([.,;:])", r"\1", text)
         if not text.strip():
             return
         size, leading = 9.0, 12.5
@@ -213,6 +216,14 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
     if rep.executiveSummary:
         render_heading("Executive Summary")
         render_paragraph(rep.executiveSummary)
+    if rep.research_coverage:
+        render_paragraph(rep.research_coverage)
+
+    if rep.methodology:
+        render_heading("Methodology")
+        for line in rep.methodology.splitlines():
+            if line.strip() and not line.startswith("### "):
+                render_paragraph(line.replace("**", "").replace("`", ""))
 
     # 2. Literature Inventory Table (wrapped cells, zero truncation)
     if rep.comparisonTable:
@@ -220,14 +231,14 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         col_widths = [215.0, 42.0, 165.0, 73.3]
         header_h = 18.0
         headers = ["Paper", "Year", "Venue", "Citations"]
-        check_space(header_h + 24.0)
-        x = margin
-        for idx, h_text in enumerate(headers):
-            cell_w = col_widths[idx]
-            current_page.draw_rect(fitz.Rect(x, y_cursor, x + cell_w, y_cursor + header_h), color=(0.8, 0.85, 0.9), fill=(0.94, 0.96, 0.98))
-            current_page.insert_text((x + 4, y_cursor + 12), h_text, fontsize=7.5, fontname="helv", color=(0.15, 0.2, 0.3))
-            x += cell_w
-        y_cursor += header_h
+        def render_table_header():
+            nonlocal y_cursor
+            x = margin
+            for cell_w, label in zip(col_widths, headers):
+                current_page.draw_rect(fitz.Rect(x, y_cursor, x + cell_w, y_cursor + header_h), color=(0.8, 0.85, 0.9), fill=(0.94, 0.96, 0.98))
+                current_page.insert_text((x + 4, y_cursor + 12), label, fontsize=7.5, fontname="helv", color=(0.15, 0.2, 0.3))
+                x += cell_w
+            y_cursor += header_h
 
         for r_idx, row in enumerate(rep.comparisonTable):
             vals = [
@@ -241,7 +252,10 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
                 for idx, val_text in enumerate(vals)
             ]
             row_h = max(18.0, 6.0 + max(len(lines) for lines in wrapped_cols) * 10.0)
-            check_space(row_h + 4)
+            previous_page = current_page.number
+            check_space(row_h + header_h + 4)
+            if r_idx == 0 or current_page.number != previous_page:
+                render_table_header()
             x = margin
             bg_col = (1.0, 1.0, 1.0) if r_idx % 2 == 0 else (0.98, 0.98, 0.99)
             for idx, lines in enumerate(wrapped_cols):
@@ -259,16 +273,19 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
     if getattr(rep, "method_comparison", None):
         render_heading("Evidence-Backed Method Comparison")
         for mrow in rep.method_comparison:
-            render_heading(f"{mrow.method} [{mrow.source_type}]", level=2)
-            parts = [
-                f"Mechanism: {mrow.mechanism}.",
-                f"Reported Performance: {mrow.reported_result}.",
-                f"External Tools: {mrow.external_tools}.",
-                f"Failure Modes: {mrow.failure_modes}.",
-                f"Benchmark Scope: {mrow.benchmark} ({mrow.experimental_conditions}).",
-                f"Attribution: {mrow.attribution} {mrow.citation_id}".strip() + ".",
-            ]
-            render_paragraph(" ".join(parts))
+            render_heading(mrow.method, level=2)
+            parts = (
+                ("Mechanism", mrow.mechanism), ("Reported performance", mrow.reported_result),
+                ("External tools", mrow.external_tools), ("Failure modes", mrow.failure_modes),
+                ("Benchmark", mrow.benchmark), ("Experimental conditions", mrow.experimental_conditions),
+            )
+            shown = False
+            for label, value in parts:
+                if value and not value.lower().startswith(("not established", "no verified")):
+                    render_paragraph(f"{label} — {value.rstrip('.')}.")
+                    shown = True
+            if not shown:
+                render_paragraph(mrow.reported_result)
 
     # 3. Detailed Research Findings
     if rep.findings:
@@ -312,9 +329,14 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
     if getattr(rep, "evidence_appendix", None):
         render_heading("Evidence Appendix & Provenance Trace")
         for entry in rep.evidence_appendix:
+            nli_label = entry.nli_label or entry.verdict
+            basis = f"; {entry.verification_basis}" if entry.verification_basis else ""
+            quote = f'Exact quote: "{entry.quote}"'
+            statement = f"{entry.claim} | {quote}" if entry.claim != entry.quote else quote
             render_paragraph(
-                f"{entry.citation} [{entry.claim_id}] ({entry.paper_title} | {entry.page_or_source} | NLI={entry.verdict}, "
-                f"num={entry.numerical_check}): {entry.claim} | Exact Quote: \"{entry.quote}\""
+                f"{entry.citation} [{entry.claim_id}] ({entry.paper_title} | {entry.page_or_source} | NLI={nli_label}{basis}, "
+                f"numerical check={entry.numerical_check}): {statement}",
+                preserve_source_quote=True,
             )
 
     # Running Footer on all pages
@@ -340,7 +362,7 @@ def _build_pdf_report_fallback(inv: ResearchInvestigation, validate: bool = True
     lines_to_draw: list[tuple[float, str]] = [
         (13.0, "ResearchLens - Autonomous Academic Synthesis"),
     ]
-    for q_line in (_pdf_wrap(_pdf_safe(f"Research Question: {inv.question}"), 495.0, 9.0) or [_pdf_safe(inv.question)]):
+    for q_line in wrap(_pdf_safe(f"Research Question: {inv.question}"), width=95):
         lines_to_draw.append((9.0, q_line))
     if inv.report:
         rep = inv.report

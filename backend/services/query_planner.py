@@ -118,7 +118,7 @@ def _clean_phrase_to_title(phrase: str) -> str:
 
 def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
     """Split comparative/compound questions into clean items plus optional shared context suffix."""
-    q_clean = question.strip().rstrip("?").strip()
+    q_clean = question.strip().rstrip("?.!").strip()
     if not q_clean:
         return [], ""
 
@@ -163,6 +163,8 @@ def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
 
 def _format_clause_label(clause: str) -> str:
     """Format a human-readable label preserving acronyms/mixed-case identifiers like ReAct or CoT."""
+    if re.fullmatch(r"[\w-]+\s+\([^()]+\)", clause):
+        return clause
     cleaned = _clean_phrase_to_title(clause)
     if cleaned:
         return cleaned
@@ -238,6 +240,10 @@ def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_
             comparison_dimensions=dims if q_type in ("comparison", "literature_review") else dims[:3],
             overlap_note=overlap_note,
             required_evidence_count=1,
+            title_guesses=[
+                title for pattern, _, titles in _CANONICAL_SEEDS if pattern.search(clause)
+                for title in titles
+            ] if getattr(settings, "SEED_PAPERS_ENABLED", True) else [],
         )
         objectives.append(spec.model_dump())
 
@@ -436,9 +442,14 @@ _CANONICAL_SEEDS: list[tuple[re.Pattern, list[str], list[str]]] = [
         ["Chain-of-Thought Prompting Elicits Reasoning in Large Language Models"],
     ),
     (
+        re.compile(r"\bReAct\b|synergizing reasoning and acting"),
+        ["ReAct Synergizing Reasoning and Acting in Language Models Yao"],
+        ["ReAct: Synergizing Reasoning and Acting in Language Models"],
+    ),
+    (
         re.compile(r"\b(tool[- ]augmented|toolformer|tool use.*language model)\b", re.I),
         ["Toolformer Language Models Can Teach Themselves to Use Tools Schick", "ReAct Synergizing Reasoning and Acting in Language Models Yao", "tool-augmented reasoning language models"],
-        ["Toolformer: Language Models Can Teach Themselves to Use Tools", "ReAct: Synergizing Reasoning and Acting in Language Models"],
+        ["Toolformer: Language Models Can Teach Themselves to Use Tools"],
     ),
 ]
 
@@ -488,7 +499,8 @@ def fallback_query_planner(question: str) -> QueryPlan:
 
     # Per-objective queries go first so no objective is starved
     for obj in objectives:
-        oq = (obj.get("query") or "").strip()
+        known_titles = obj["title_guesses"]
+        oq = known_titles[0] if len(objectives) > 1 and known_titles else obj["query"]
         if oq and oq not in queries:
             queries.append(oq)
 
@@ -594,7 +606,7 @@ async def plan_research_queries(question: str) -> QueryPlan:
 
                     if llm_subs:
                         # Preserve objective count if deterministic decomposition found more distinct objectives
-                        if len(llm_subs) >= len(plan.get("sub_questions", [])):
+                        if len(plan["objectives"]) < 2 and len(llm_subs) >= len(plan.get("sub_questions", [])):
                             plan["sub_questions"] = llm_subs[:5]
                             plan["objectives"] = _build_objectives(
                                 question, llm_subs[:5], "", plan["question_type"]
@@ -604,7 +616,8 @@ async def plan_research_queries(question: str) -> QueryPlan:
                         logger.warning("[QueryPlanner] Fallback sub_questions preserved: LLM JSON contained no sub_questions")
 
                     if llm_queries:
-                        merged_queries = list(dict.fromkeys(llm_queries + plan["queries"]))
+                        priority = plan["queries"][:len(plan["objectives"])] if len(plan["objectives"]) > 1 else []
+                        merged_queries = list(dict.fromkeys(priority + llm_queries + plan["queries"]))
                         plan["queries"] = merged_queries[:6]
                         used_llm = True
                     if llm_titles:

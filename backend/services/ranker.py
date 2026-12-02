@@ -969,6 +969,7 @@ def rank_papers(
     title_guesses: Optional[list[str]] = None,
     depth: ResearchDepth = ResearchDepth.STANDARD,
     anchor_paper: Optional[Paper] = None,
+    objectives: Optional[list[Any]] = None,
 ) -> list[Paper]:
     """
     Ranks papers using a multi-factor scoring formula:
@@ -1290,6 +1291,17 @@ def rank_papers(
                     len(relevant_pool), min_relevance, len(ranked),
                 )
 
+    if question_type != "factual_lookup" and objectives and len(objectives) > 1:
+        reserved: dict[str, Paper] = {}
+        for obj in objectives:
+            matches = _rank_for_objective(ranked_pool, obj)
+            if matches:
+                paper = matches[0]
+                paper.is_background = False
+                reserved[paper.id] = paper
+        reserved.update((p.id, p) for p in ranked)
+        ranked = list(reserved.values())[:target_count]
+
     if not ranked:
         logger.info("[Ranker] No candidate papers available after ranking.")
         return []
@@ -1301,6 +1313,29 @@ def rank_papers(
         p.id = f"paper-{idx}"
 
     return ranked
+
+
+def _rank_for_objective(papers: list[Paper], objective: Any) -> list[Paper]:
+    from .query_planner import META_WORDS, STOP_WORDS
+
+    obj = objective if isinstance(objective, dict) else objective.model_dump()
+    titles = {normalize_paper_title(title) for title in obj.get("title_guesses", [])}
+    label = re.sub(r"\([^()]*\)", "", obj.get("label", ""))
+    generic = META_WORDS | STOP_WORDS | {"large", "language", "llm", "llms", "prompting", "technique"}
+
+    def terms(text: str) -> set[str]:
+        return {token for token in re.findall(r"[a-z0-9]+", text.lower()) if len(token) > 2 and token not in generic}
+
+    label_terms = terms(label) or terms(obj.get("query", ""))
+    scored = []
+    for paper in papers:
+        title_terms = terms(paper.title)
+        exact = normalize_paper_title(paper.title) in titles
+        in_title = bool(label_terms and label_terms <= title_terms)
+        in_abstract = bool(label_terms and label_terms <= terms(paper.abstract or ""))
+        if exact or in_title or in_abstract:
+            scored.append(((exact, in_title, paper.relevance_score or 0.0, paper.citationCount or 0), paper))
+    return [paper for _, paper in sorted(scored, key=lambda entry: entry[0], reverse=True)]
 
 
 def select_anchors_by_objective(
@@ -1321,26 +1356,8 @@ def select_anchors_by_objective(
     for obj in objectives:
         obj_id = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", "obj-1")
         obj_label = obj.get("label") if isinstance(obj, dict) else getattr(obj, "label", "")
-        obj_query = obj.get("query") if isinstance(obj, dict) else getattr(obj, "query", "")
-        obj_tokens = {
-            t for t in re.findall(r"[a-z0-9]+", f"{obj_label} {obj_query}".lower())
-            if len(t) > 2
-        }
-
-        scored: list[tuple[float, Paper]] = []
-        for p in papers:
-            title_low = (p.title or "").lower()
-            abs_low = (p.abstract or "").lower()
-            title_hits = sum(2.0 for tok in obj_tokens if tok in title_low)
-            abs_hits = sum(0.8 for tok in obj_tokens if tok in abs_low)
-            full_text_bonus = 1.0 if (getattr(p, "evidence_source", "") == "full_text" or (p.passages and not getattr(p, "is_abstract_only", False))) else 0.0
-            base_rel = float(getattr(p, "relevance_score", 0.0) or 0.0)
-            score = title_hits + abs_hits + full_text_bonus + base_rel
-            if title_hits > 0 or abs_hits > 0:
-                scored.append((score, p))
-
-        scored.sort(key=lambda item: (item[0], getattr(item[1], "citationCount", 0) or 0), reverse=True)
-        matched_papers = [p for _, p in scored[:per_objective_quota]]
+        matches = _rank_for_objective(papers, obj)
+        matched_papers = matches[:per_objective_quota]
         for p in matched_papers:
             obj_ids = list(getattr(p, "objective_ids", None) or [])
             if obj_id not in obj_ids:
@@ -1352,7 +1369,7 @@ def select_anchors_by_objective(
         coverage_hints[obj_id] = {
             "objective_id": obj_id,
             "label": obj_label,
-            "matched_papers": len(scored),
+            "matched_papers": len(matches),
             "selected_papers": len(matched_papers),
             "anchor_paper_id": getattr(anchor, "id", None) if anchor else None,
         }

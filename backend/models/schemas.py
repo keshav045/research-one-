@@ -135,6 +135,7 @@ class ObjectiveSpec(BaseModel):
     )
     overlap_note: str = ""
     required_evidence_count: int = 1
+    title_guesses: list[str] = Field(default_factory=list)
 
 
 class ObjectiveCoverage(BaseModel):
@@ -380,6 +381,8 @@ class EvidenceAppendixEntry(BaseModel):
     verdict: str
     entailment_score: Optional[float] = None
     numerical_check: str = "not_applicable"
+    nli_label: Optional[str] = None
+    verification_basis: Optional[str] = None
 
 
 class AuditResult(BaseModel):

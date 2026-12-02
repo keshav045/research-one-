@@ -135,7 +135,7 @@ def _is_malformed_fragment(sent: str) -> bool:
     s = sent.strip()
     if re.search(r"\(\s*(?:e\.g|i\.e)\.?\s*(?:\[\d+\])?\.?$", s, re.IGNORECASE):
         return True
-    if s.count("(") > s.count(")") or s.count("[") > s.count("]"):
+    if s.count("(") != s.count(")") or s.count("[") != s.count("]"):
         return True
     if re.search(r"\b(?:e\.g|i\.e|et\s+al)$", s, re.IGNORECASE):
         return True
@@ -432,7 +432,8 @@ def extract_and_verify_evidence_with_records(
         rel_pairs = []
         for c in candidate_claims:
             rec_p = paper_map.get(c["record"].paper_id)
-            is_anc = (anchor_paper_id and c["record"].paper_id == anchor_paper_id) or getattr(rec_p, "is_anchor", False)
+            obj_anchor = (anchor_by_objective or {}).get(c["objective_id"])
+            is_anc = c["record"].paper_id == (getattr(obj_anchor, "id", None) or anchor_paper_id)
             if is_anc and rec_p:
                 rel_pairs.append([c["sub_q"], f"{rec_p.title}: {c['sentence']}"])
             else:
@@ -467,7 +468,8 @@ def extract_and_verify_evidence_with_records(
 
         is_source_match = check_verbatim_source_match(claim_text, p_text)
         num_status, num_reasons = check_numerical_assertion(claim_text, p_text)
-        is_anc = (anchor_paper_id and record.paper_id == anchor_paper_id) or getattr(paper, "is_anchor", False)
+        obj_anchor = (anchor_by_objective or {}).get(obj_id)
+        is_anc = record.paper_id == (getattr(obj_anchor, "id", None) or anchor_paper_id)
         eff_threshold = min(rel_threshold, 0.15) if is_anc else rel_threshold
         is_relevant = rel_score >= eff_threshold
 

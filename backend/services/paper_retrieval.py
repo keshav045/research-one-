@@ -382,20 +382,22 @@ def get_provider_telemetry() -> dict[str, dict[str, Any]]:
         return out
 
 
-def summarize_source_status() -> str:
+def summarize_source_status(statuses: Optional[dict[str, str]] = None) -> str:
     """Returns a clean user-facing summary line of source statuses without raw HTTP or query text."""
-    statuses = get_source_status()
+    if statuses is None:
+        statuses = get_source_status()
     status_map = {
         "RATE_LIMITED": "rate limited",
         "ERROR": "unavailable",
+        "SUCCESS": "success",
         "OK": "ok",
         "PARTIAL": "partial results",
-        "PENDING": "ok",
+        "PENDING": "pending",
         "NO_RESULTS": "no results",
+        "NOT_USED": "not selected",
     }
     parts = []
-    for src in ["Semantic Scholar", "arXiv", "OpenAlex"]:
-        st = statuses.get(src, "PENDING")
+    for src, st in statuses.items():
         desc = status_map.get(st, st.lower())
         parts.append(f"{src}: {desc}")
     return "; ".join(parts)
@@ -1308,8 +1310,14 @@ async def retrieve_candidate_papers(
     openalex_candidates: list[Paper] = []
     s2_candidates: list[Paper] = []
 
+    def record_search_status(source: str, candidates: list[Paper], previous_errors: int) -> None:
+        errors = get_provider_telemetry().get(source, {}).get("errors", 0) > previous_errors
+        status = "PARTIAL" if errors and candidates else "ERROR" if errors else "SUCCESS" if candidates else "NO_RESULTS"
+        set_source_status(source, status)
+
     async def _run_arxiv_branch() -> None:
         if (ResearchSource.ARXIV in sources or "arXiv" in source_values) and getattr(settings, "ARXIV_ENABLED", True):
+            previous_errors = get_provider_telemetry().get("arXiv", {}).get("errors", 0)
             query_exprs: list[str] = []
             for title in valid_guesses[:2]:
                 clean_title = re.sub(r'["\']', '', title).strip()
@@ -1328,12 +1336,13 @@ async def retrieve_candidate_papers(
                 for r in arxiv_results:
                     if isinstance(r, list):
                         arxiv_candidates.extend(r)
-            set_source_status("arXiv", "SUCCESS" if arxiv_candidates else "NO_RESULTS")
+            record_search_status("arXiv", arxiv_candidates, previous_errors)
         else:
             set_source_status("arXiv", "NOT_USED")
 
     async def _run_openalex_branch() -> None:
         if (ResearchSource.OPENALEX in sources or "OpenAlex" in source_values) and getattr(settings, "OPENALEX_ENABLED", True):
+            previous_errors = get_provider_telemetry().get("OpenAlex", {}).get("errors", 0)
             openalex_queries: list[str] = []
             distinctive_term = extract_distinctive_term(question)
             if distinctive_term and distinctive_term not in openalex_queries:
@@ -1351,12 +1360,13 @@ async def retrieve_candidate_papers(
                 for r in openalex_results:
                     if isinstance(r, list):
                         openalex_candidates.extend(r)
-            set_source_status("OpenAlex", "SUCCESS" if openalex_candidates else "NO_RESULTS")
+            record_search_status("OpenAlex", openalex_candidates, previous_errors)
         else:
             set_source_status("OpenAlex", "NOT_USED")
 
     async def _run_s2_branch() -> None:
         if (ResearchSource.SEMANTIC_SCHOLAR in sources or "Semantic Scholar" in source_values) and getattr(settings, "SEMANTIC_SCHOLAR_ENABLED", True):
+            previous_errors = get_provider_telemetry().get("Semantic Scholar", {}).get("errors", 0)
             s2_queries_list: list[str] = []
             for g in valid_guesses[:1]:
                 if g not in s2_queries_list:
@@ -1388,10 +1398,8 @@ async def retrieve_candidate_papers(
                 set_source_status("Semantic Scholar", "RATE_LIMITED")
                 warn_msg = "Semantic Scholar rate limit reached for some queries; results may have incomplete source coverage."
                 _record_retrieval_error(warn_msg)
-            elif s2_candidates:
-                set_source_status("Semantic Scholar", "SUCCESS")
             else:
-                set_source_status("Semantic Scholar", "NO_RESULTS")
+                record_search_status("Semantic Scholar", s2_candidates, previous_errors)
         else:
             set_source_status("Semantic Scholar", "NOT_USED")
 

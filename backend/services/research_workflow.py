@@ -129,7 +129,7 @@ def determine_investigation_status(
     elif integrity < 0.80 or anchor_conf == "uncertain" or is_abstract_only:
         status = "completed_with_warnings"
         if integrity < 0.80:
-            status_reasons.append(f"Citation integrity ({integrity:.1%}) is below the 80% threshold.")
+            status_reasons.append(f"The writer-stage evidence check accepted {integrity:.1%} of draft answer claims.")
         if anchor_conf == "uncertain":
             status_reasons.append(confidence_note or "Anchor paper selection is marked uncertain.")
         if is_abstract_only:
@@ -940,7 +940,7 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
         job.citation_coverage = metrics.citationCoverage  # BUG-06 fix: was never written to DB
         job.uncited_sentences = metrics.uncitedSentences  # persist uncited sentence count
         # B7: Post-Generation Audit & Validation Gate — only on substantive reports with findings.
-        from .report_validator import audit_final_report, repair_final_report, validate_report
+        from .report_validator import audit_final_report, freeze_audited_report, repair_final_report, validate_report
         has_findings_content = bool(report.findings and any(
             s.paragraphs for s in report.findings
         ))
@@ -959,7 +959,6 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
                 report, strip_actions = repair_final_report(report, failed_items, citations, final_strip=True)
                 audit_res, failed_items = audit_final_report(report, citations, papers=enriched_papers)
                 audit_res.repaired_actions.extend(strip_actions)
-            report.audit_frozen = True
             debug_info["post_audit"] = audit_res.model_dump()
             debug_info["repair_count"] = rep_idx
 
@@ -977,6 +976,12 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
                     status_reasons.append(fail_desc)
                 else:
                     status_reasons = [fail_desc]
+            else:
+                freeze_audited_report(report, audit_res)
+                debug_info["citation_integrity"] = audit_res.integrity_ratio or 0.0
+                if not audit_res.supported_claims_count:
+                    job.status = "insufficient_evidence"
+                    job.failure_reason = "No supported claims remained after the final evidence audit."
         else:
             logger.debug("[Pipeline] Skipping report validation gate — no findings content (job %s)", job_id)
 
@@ -1051,6 +1056,9 @@ def job_to_investigation(job: ResearchJob) -> ResearchInvestigation:
     rep_def = getattr(report, "integrity_definition", "") if report else ""
     ft_share = getattr(report, "full_text_claim_share", None) if report else None
     ab_share = getattr(report, "abstract_claim_share", None) if report else None
+    if report and report.audit_frozen:
+        cite_integrity_float = report.integrity_numerator / rep_denom if rep_denom else 0.0
+        citation_integrity = round(cite_integrity_float * 100.0, 1)
     if not rep_display:
         rep_display = "N/A (0/0 eligible claims)" if rep_denom == 0 else f"{citation_integrity:.1f}%"
 
@@ -1083,6 +1091,7 @@ def job_to_investigation(job: ResearchJob) -> ResearchInvestigation:
         and job.contradicted_claims == 0
         and not has_severe_retrieval_failure
         and (research_depth >= 40.0 or is_anchor_verified)
+        and not (report and report.missing_objectives)
     ):
         conf = "HIGH"
     else:

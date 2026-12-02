@@ -51,7 +51,7 @@ from ..security import validate_research_query
 from .evidence import extract_and_verify_evidence, extract_and_verify_evidence_with_records
 _default_extract_and_verify_evidence = extract_and_verify_evidence
 from .local_llm_service import _call_llm, synthesize_report
-from .report_validator import audit_final_report, repair_final_report
+from .report_validator import audit_final_report, freeze_audited_report, repair_final_report
 from .pdf_extractor import (
     build_diagnostic_counters,
     extract_papers_batch,
@@ -465,7 +465,8 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
     t0 = time.time()
     logger.info("[LangGraph:RerankFetch] Deduplicating and ranking %d candidate papers...", len(papers))
 
-    deduped = filter_and_deduplicate(papers)
+    # Ranking assigns report-local IDs and extraction attaches passages to its copies.
+    deduped = filter_and_deduplicate([paper.model_copy(deep=True) for paper in papers])
     unique_count = len(deduped)
 
     # Fast citation enrichment
@@ -500,6 +501,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
                 None,
             )
 
+    objectives = state.get("objectives") or []
     ranked_papers = rank_papers(
         question=question,
         papers=enriched_candidates,
@@ -507,6 +509,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         title_guesses=expected_titles,
         depth=depth,
         anchor_paper=anchor_paper,
+        objectives=objectives,
     )
 
     if anchor_paper:
@@ -520,7 +523,6 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         if matched_p:
             matched_p.is_anchor = True
 
-    objectives = state.get("objectives") or []
     anchor_by_objective: Dict[str, Optional[Paper]] = {}
     obj_cov_hints: Dict[str, Any] = {}
     if objectives:
@@ -610,7 +612,6 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
                 passages.append(dict(pass_obj))
 
     return {
-        "papers": enriched_papers,
         "ranked_papers": enriched_papers,
         "passages": passages,
         "acquisition_records": acquisition_records,
@@ -1056,6 +1057,7 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
     latest_audit = audit_history[-1] if audit_history else None
     status = state.get("status", "completed")
     failure_reason = state.get("failure_reason")
+    status_reasons = list(state.get("status_reasons") or [])
 
     if latest_audit is not None:
         debug_info["post_audit"] = latest_audit.model_dump()
@@ -1064,18 +1066,19 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
             status = "generation_error"
             failure_reason = "The report did not pass the final evidence audit."
             report = None
-        elif latest_audit.audited_claims_count == 0 and status in ("completed", "completed_with_warnings"):
+        elif latest_audit.supported_claims_count == 0:
             status = "insufficient_evidence"
             failure_reason = "No supported claims remained after the final evidence audit."
+        elif status == "insufficient_evidence":
+            status = "completed_with_warnings"
+            status_reasons = ["The final audit verified detailed evidence after the draft answer had insufficient support."]
 
     if report is not None:
-        report.audit_frozen = True
         if latest_audit is not None:
-            report.integrity_numerator = latest_audit.supported_claims_count
-            report.integrity_denominator = latest_audit.audited_claims_count
-            report.integrity_display = latest_audit.integrity_display
-            report.full_text_claim_share = latest_audit.full_text_claim_share
-            report.abstract_claim_share = latest_audit.abstract_claim_share
+            freeze_audited_report(report, latest_audit)
+        if report.missing_objectives and status in ("completed", "completed_with_warnings"):
+            status = "completed_with_warnings"
+            status_reasons.append(f"Insufficient verified evidence for {', '.join(report.missing_objectives)}.")
 
     cited_ids = {
         getattr(p, "canonical_id", None) or p.id
@@ -1090,7 +1093,7 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
     if acq_records:
         diag = build_diagnostic_counters(
             discovered=int(debug_info.get("raw_discovered_total", debug_info.get("papers_discovered", len(ranked_papers)))),
-            unique_papers=ranked_papers,
+            unique_papers=state.get("papers") or ranked_papers,
             relevant_papers=ranked_papers,
             acquisition_records=acq_records,
             evidence_bearing_ids=ev_bearing_ids or None,
@@ -1144,6 +1147,7 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
         "report": report,
         "status": status,
         "failure_reason": failure_reason,
+        "status_reasons": status_reasons,
         "diagnostic_counters": diag,
         "manifest": manifest,
         "debug_info": debug_info,
