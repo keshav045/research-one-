@@ -19,7 +19,7 @@ from typing import Optional, Any
 import httpx
 import numpy as np
 
-from ..config import settings
+from ..config import offline_evaluation, settings
 from ..models.schemas import Paper, ResearchDepth
 from .embeddings import embed_query, embed_texts
 
@@ -39,7 +39,7 @@ def get_reranker():
     try:
         from sentence_transformers import CrossEncoder
         logger.info("[Ranker] Loading CrossEncoder reranker: %s", settings.RERANK_MODEL)
-        _reranker_model = CrossEncoder(settings.RERANK_MODEL, max_length=512)
+        _reranker_model = CrossEncoder(settings.RERANK_MODEL, max_length=512, local_files_only=offline_evaluation.get())
         logger.info("[Ranker] CrossEncoder ready")
     except Exception as exc:
         logger.warning("[Ranker] CrossEncoder load failed (%s) - falling back to embeddings", exc)
@@ -286,6 +286,8 @@ async def citation_chasing(
     counts reference frequency, filters for CS/ML field, logs top 5 most-referenced works,
     and returns (chased_papers, ref_counter, ref_citers).
     """
+    if offline_evaluation.get():
+        return [], Counter(), {}
     sorted_cands = sorted(candidates, key=lambda p: getattr(p, "citationCount", 0) or 0, reverse=True)
     top_15 = sorted_cands[:15]
     if not top_15:
@@ -738,16 +740,52 @@ def _normalize_title(title: str) -> str:
 
 def _extract_arxiv_id(paper: Paper) -> Optional[str]:
     """Extract clean arXiv ID without version suffix."""
+    if getattr(paper, "arxiv_id", None):
+        return re.sub(r"v\d+$", "", str(paper.arxiv_id).strip(), flags=re.IGNORECASE)
     if paper.doi and "10.48550/arxiv." in paper.doi.lower():
         raw_id = paper.doi.lower().split("10.48550/arxiv.")[-1].strip()
-        return re.sub(r"v\d+$", "", raw_id)
+        return re.sub(r"v\d+$", "", raw_id, flags=re.IGNORECASE)
     if paper.id.startswith("arxiv-"):
         raw_id = paper.id[len("arxiv-"):].strip()
-        return re.sub(r"v\d+$", "", raw_id)
+        return re.sub(r"v\d+$", "", raw_id, flags=re.IGNORECASE)
     if paper.pdfUrl and "arxiv.org/pdf/" in paper.pdfUrl:
         raw_id = paper.pdfUrl.split("arxiv.org/pdf/")[-1].replace(".pdf", "").strip()
-        return re.sub(r"v\d+$", "", raw_id)
+        return re.sub(r"v\d+$", "", raw_id, flags=re.IGNORECASE)
     return None
+
+
+def _extract_arxiv_version(paper: Paper) -> Optional[str]:
+    """Extract version suffix (e.g. 'v2') if present across ID/DOI/URL/field."""
+    if getattr(paper, "version", None):
+        return str(paper.version).strip()
+    candidates = [
+        paper.id or "",
+        paper.doi or "",
+        paper.pdfUrl or "",
+        getattr(paper, "paper_url", "") or "",
+        str(getattr(paper, "arxiv_id", "") or ""),
+    ]
+    for cand in candidates:
+        m = re.search(r"(v\d+)(?:\.pdf)?$", cand.strip(), re.IGNORECASE)
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def _collect_paper_urls(paper: Paper) -> list[str]:
+    """Collect unique HTTP(S) PDF/landing URLs present on a paper record."""
+    urls: list[str] = []
+    for raw in [
+        paper.pdfUrl,
+        getattr(paper, "paper_url", None),
+        getattr(paper, "openAccessPdfUrl", None),
+        *(getattr(paper, "provider_urls", None) or []),
+    ]:
+        if isinstance(raw, str):
+            clean = raw.strip()
+            if clean.startswith(("http://", "https://")) and clean not in urls:
+                urls.append(clean)
+    return urls
 
 
 def _extract_doi(paper: Paper) -> Optional[str]:
@@ -845,9 +883,18 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             ex_cites = getattr(existing, "citationCount", 0) or 0
             if p_cites > ex_cites:
                 existing.citationCount = p_cites
-            # 2. PDF URL
+            # 2. PDF URL & merged provider URLs (preserve mirrors & versions)
             if not existing.pdfUrl and p.pdfUrl:
                 existing.pdfUrl = p.pdfUrl
+            merged_urls = list(getattr(existing, "provider_urls", None) or [])
+            for u in _collect_paper_urls(p):
+                if u not in merged_urls:
+                    merged_urls.append(u)
+            existing.provider_urls = merged_urls
+            p_ver = _extract_arxiv_version(p)
+            ex_ver = getattr(existing, "version", None)
+            if p_ver and (not ex_ver or (p_ver.startswith("v") and ex_ver.startswith("v") and int(p_ver[1:]) > int(ex_ver[1:]))):
+                existing.version = p_ver
             # 3. Abstract (prefer longer, richer text)
             if len(p.abstract or "") > len(existing.abstract or ""):
                 existing.abstract = p.abstract
@@ -884,6 +931,22 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             continue
 
         # New canonical paper
+        canon_id = (
+            f"doi:{doi}"
+            if doi
+            else f"arxiv:{aid}"
+            if aid
+            else f"s2:{s2id}"
+            if s2id
+            else f"openalex:{oaid}"
+            if oaid
+            else f"title:{title_key}"
+        )
+        p.canonical_id = canon_id
+        p.version = _extract_arxiv_version(p)
+        p.provider_urls = _collect_paper_urls(p)
+        if aid and not getattr(p, "arxiv_id", None):
+            p.arxiv_id = aid
         if doi:
             key_to_paper[f"doi:{doi}"] = p
         if aid:
@@ -1238,3 +1301,60 @@ def rank_papers(
         p.id = f"paper-{idx}"
 
     return ranked
+
+
+def select_anchors_by_objective(
+    papers: list[Paper],
+    objectives: list[Any],
+    per_objective_quota: int = 4,
+) -> tuple[dict[str, Optional[Paper]], dict[str, dict[str, Any]]]:
+    """
+    Assign papers to objectives via lexical + relevance scoring and select a dedicated
+    anchor paper per objective without allowing a single topic to crowd out others.
+    Returns (anchor_by_objective, coverage_hints).
+    """
+    anchor_by_objective: dict[str, Optional[Paper]] = {}
+    coverage_hints: dict[str, dict[str, Any]] = {}
+    if not papers or not objectives:
+        return anchor_by_objective, coverage_hints
+
+    for obj in objectives:
+        obj_id = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", "obj-1")
+        obj_label = obj.get("label") if isinstance(obj, dict) else getattr(obj, "label", "")
+        obj_query = obj.get("query") if isinstance(obj, dict) else getattr(obj, "query", "")
+        obj_tokens = {
+            t for t in re.findall(r"[a-z0-9]+", f"{obj_label} {obj_query}".lower())
+            if len(t) > 2
+        }
+
+        scored: list[tuple[float, Paper]] = []
+        for p in papers:
+            title_low = (p.title or "").lower()
+            abs_low = (p.abstract or "").lower()
+            title_hits = sum(2.0 for tok in obj_tokens if tok in title_low)
+            abs_hits = sum(0.8 for tok in obj_tokens if tok in abs_low)
+            full_text_bonus = 1.0 if (getattr(p, "evidence_source", "") == "full_text" or (p.passages and not getattr(p, "is_abstract_only", False))) else 0.0
+            base_rel = float(getattr(p, "relevance_score", 0.0) or 0.0)
+            score = title_hits + abs_hits + full_text_bonus + base_rel
+            if title_hits > 0 or abs_hits > 0:
+                scored.append((score, p))
+
+        scored.sort(key=lambda item: (item[0], getattr(item[1], "citationCount", 0) or 0), reverse=True)
+        matched_papers = [p for _, p in scored[:per_objective_quota]]
+        for p in matched_papers:
+            obj_ids = list(getattr(p, "objective_ids", None) or [])
+            if obj_id not in obj_ids:
+                obj_ids.append(obj_id)
+                p.objective_ids = obj_ids
+
+        anchor = matched_papers[0] if matched_papers else None
+        anchor_by_objective[obj_id] = anchor
+        coverage_hints[obj_id] = {
+            "objective_id": obj_id,
+            "label": obj_label,
+            "matched_papers": len(scored),
+            "selected_papers": len(matched_papers),
+            "anchor_paper_id": getattr(anchor, "id", None) if anchor else None,
+        }
+
+    return anchor_by_objective, coverage_hints

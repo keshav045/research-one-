@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import List
 
@@ -109,7 +110,7 @@ import tempfile
 
 def _get_cloud_safe_db_url() -> str:
     custom_url = os.getenv("DATABASE_URL")
-    if custom_url and not custom_url.endswith("researchlens.db"):
+    if custom_url:
         return custom_url
 
     # Check if on Streamlit Cloud or containerized Linux
@@ -145,7 +146,7 @@ try:
     torch.set_num_threads(max(1, _threads))
 except Exception:
     pass
-from backend.models.database import PaperRecord, ResearchJob, SessionLocal, create_tables
+from backend.models.database import PaperRecord, ResearchJob, SessionLocal, create_tables, delete_investigation
 from backend.models.schemas import (
     Citation,
     CitationStatus,
@@ -189,27 +190,16 @@ def get_cached_nli_components():
     return get_nli_components()
 
 
-def init_database() -> None:
+@st.cache_resource(show_spinner=False)
+def init_database() -> bool:
     """Initialize SQLite tables and recover any stale in_progress jobs."""
-    try:
-        create_tables()
-        db = SessionLocal()
-        try:
-            stale = db.query(ResearchJob).filter(ResearchJob.status == "in_progress").all()
-            for j in stale:
-                j.status = "failed"
-                j.failure_reason = "Application restarted while this job was executing. Please retry."
-            if stale:
-                db.commit()
-        except Exception as query_exc:
-            logger.warning("Could not query stale jobs on startup: %s", query_exc)
-        finally:
-            db.close()
-    except Exception as exc:
-        logger.error("Database initialization failed (running in degraded ephemeral mode): %s", exc)
-
-
-init_database()
+    create_tables()
+    with SessionLocal.begin() as db:
+        stale = db.query(ResearchJob).filter(ResearchJob.status == "in_progress").all()
+        for job in stale:
+            job.status = "failed"
+            job.failure_reason = "Application restarted while this job was executing. Please retry."
+    return True
 
 
 # ── 5. Helper Functions ────────────────────────────────────────────────────────
@@ -236,33 +226,49 @@ def render_verdict_badge(verdict: str) -> str:
         return '<span style="background-color:#4B5563;color:#F3F4F6;padding:3px 8px;border-radius:12px;font-size:0.75rem;font-weight:600;">? UNSUPPORTED</span>'
 
 
+def _format_integrity_display(inv: ResearchInvestigation) -> str:
+    denom = getattr(inv, "integrity_denominator", 0)
+    disp = getattr(inv, "citation_integrity_display", "N/A")
+    if denom > 0 or (inv.citation_integrity == 0.0 and disp != "N/A"):
+        return disp
+    if inv.citation_integrity > 0:
+        return f"{inv.citation_integrity}%"
+    return disp
+
+
+def _format_citation_location(c: Citation) -> str:
+    src_type = getattr(c, "source_type", "full_text")
+    page_num = getattr(c, "page", 0) or 0
+    if src_type == "abstract_only" or page_num <= 0:
+        return "Abstract (full-text unverified)"
+    return f"Page {page_num}"
+
+
 def build_markdown_report(inv: ResearchInvestigation) -> str:
     """Construct a clean, exportable Markdown document from investigation report."""
     if not inv.report:
         return f"# ResearchLens Investigation\n\n**Status:** {inv.status}\n\n**Question:** {inv.question}"
 
     rep = inv.report
+    ft_share = getattr(inv, "full_text_claim_share", None) or getattr(rep, "full_text_claim_share", None)
+    ab_share = getattr(inv, "abstract_claim_share", None) or getattr(rep, "abstract_claim_share", None)
     lines = [
         f"# Research Report: {inv.question}",
         "",
         f"- **Date**: {inv.createdAt[:10] if inv.createdAt else datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
         f"- **Status**: `{inv.status.upper()}`",
         f"- **Research Confidence**: `{inv.research_confidence}`",
-        f"- **Citation Integrity**: `{inv.citation_integrity}%`",
+        f"- **Citation Integrity**: `{_format_integrity_display(inv)}`",
         f"- **Evidence Coverage**: `{inv.evidence_coverage}%`",
         f"- **Papers Analyzed**: {inv.papersAnalyzed}",
-        "",
-        "---",
-        "",
-        "## Executive Summary",
-        "",
-        rep.executiveSummary or "No summary available.",
-        "",
     ]
+    if ft_share is not None and ab_share is not None:
+        lines.append(f"- **Provenance Share**: `{ft_share:.1%} full-text` | `{ab_share:.1%} abstract-only`")
+    lines.extend(["", "---", "", "## Executive Summary", "", rep.executiveSummary or "No summary available.", ""])
 
     if rep.comparisonTable:
         lines.extend([
-            "## Methodological Comparison",
+            "## Literature Inventory",
             "",
             "| Paper / Model | Year | Venue | Citations |",
             "| :--- | :--- | :--- | :--- |",
@@ -274,6 +280,20 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
             p_cites = row.citationCount or "Not extracted"
             lines.append(
                 f"| **{p_name}** | {p_year} | {p_venue} | {p_cites} |"
+            )
+        lines.append("")
+
+    if getattr(rep, "method_comparison", None):
+        lines.extend([
+            "## Evidence-Backed Method Comparison",
+            "",
+            "| Method | Mechanism | Performance | Tools | Failure Modes | Benchmark Scope | Provenance | Citations |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for m in rep.method_comparison:
+            lines.append(
+                f"| **{m.method}** | {m.mechanism} | {m.reported_result} | {m.external_tools} | "
+                f"{m.failure_modes} | {m.benchmark} | {m.source_type} | {m.citation_id} |"
             )
         lines.append("")
 
@@ -299,14 +319,35 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
         lines.append(rep.conclusion)
         lines.append("")
 
-    if rep.references:
+    cited_refs = getattr(rep, "cited_references", None) or rep.references
+    if cited_refs:
         lines.append("## References")
         lines.append("")
-        for idx, p in enumerate(rep.references, 1):
+        for idx, p in enumerate(cited_refs, 1):
             authors_str = ", ".join(p.authors[:3]) + (" et al." if len(p.authors) > 3 else "")
             doi_link = f" [DOI](https://doi.org/{p.doi})" if p.doi else ""
             pdf_link = f" [PDF]({p.pdfUrl})" if p.pdfUrl else ""
             lines.append(f"{idx}. **{p.title}** ({p.publicationYear}). {authors_str}. *{p.journalConference or p.source}*.{doi_link}{pdf_link}")
+        lines.append("")
+
+    if getattr(rep, "sources_consulted", None):
+        lines.append("## Sources Consulted (Background Literature)")
+        lines.append("")
+        for p in rep.sources_consulted:
+            authors_str = ", ".join(p.authors[:3]) + (" et al." if len(p.authors) > 3 else "")
+            lines.append(f"- **{p.title}** ({p.publicationYear}). {authors_str}. *{p.journalConference or p.source}*.")
+        lines.append("")
+
+    if getattr(rep, "evidence_appendix", None):
+        lines.append("## Evidence Appendix")
+        lines.append("")
+        lines.append("| ID | Citation | Paper | Location | Verdict | Numerical | Statement |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        for entry in rep.evidence_appendix:
+            lines.append(
+                f"| {entry.claim_id} | {entry.citation} | {entry.paper_title} | {entry.page_or_source} | "
+                f"{entry.verdict} | {entry.numerical_check} | {entry.claim} |"
+            )
         lines.append("")
 
     return "\n".join(lines)
@@ -314,8 +355,9 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
 
 def build_html_report(inv: ResearchInvestigation) -> str:
     """Construct a clean, printable HTML document with academic styling for PDF export."""
+    question = escape(inv.question)
     if not inv.report:
-        return f"<!DOCTYPE html><html><body><h1>{inv.question}</h1><p>Status: {inv.status}</p></body></html>"
+        return f"<!DOCTYPE html><html><body><h1>{question}</h1><p>Status: {escape(inv.status)}</p></body></html>"
 
     rep = inv.report
 
@@ -323,7 +365,8 @@ def build_html_report(inv: ResearchInvestigation) -> str:
     comp_html = ""
     if rep.comparisonTable:
         rows = "".join([
-            f"<tr><td><strong>{r.title or r.model}</strong></td><td>{r.year or 'Not extracted'}</td><td>{r.venue or 'Not extracted'}</td><td>{r.citationCount or 'Not extracted'}</td></tr>"
+            f"<tr><td><strong>{escape(r.title or r.model)}</strong></td><td>{escape(r.year or 'Not extracted')}</td>"
+            f"<td>{escape(r.venue or 'Not extracted')}</td><td>{escape(r.citationCount or 'Not extracted')}</td></tr>"
             for r in rep.comparisonTable
         ])
         comp_html = f"""
@@ -341,30 +384,31 @@ def build_html_report(inv: ResearchInvestigation) -> str:
     if rep.findings:
         findings_html = "<h2>Detailed Research Findings</h2>"
         for sec in rep.findings:
-            findings_html += f"<h3>{sec.sectionTitle}</h3>"
+            findings_html += f"<h3>{escape(sec.sectionTitle)}</h3>"
             for p in sec.paragraphs:
                 badges = "".join([
-                    f"<span style='background:#065F46;color:#FFF;padding:2px 6px;border-radius:4px;font-size:0.75rem;margin-left:4px;'>[{c.badgeNumber}] {c.paperTitle}</span>"
+                    f"<span style='background:#065F46;color:#FFF;padding:2px 6px;border-radius:4px;font-size:0.75rem;margin-left:4px;'>[{c.badgeNumber}] {escape(c.paperTitle)}</span>"
                     for c in p.citations
                 ])
-                findings_html += f"<p>{p.text} {badges}</p>"
+                findings_html += f"<p>{escape(p.text)} {badges}</p>"
 
     # Format limitations
     limitations_html = ""
     if rep.limitations:
-        lims = "".join([f"<li>{lim}</li>" for lim in rep.limitations])
+        lims = "".join(f"<li>{escape(lim)}</li>" for lim in rep.limitations)
         limitations_html = f"<h2>Limitations &amp; Boundary Conditions</h2><ul>{lims}</ul>"
 
     # Format conclusion
     conclusion_html = ""
     if rep.conclusion:
-        conclusion_html = f"<h2>Conclusion</h2><p>{rep.conclusion}</p>"
+        conclusion_html = f"<h2>Conclusion</h2><p>{escape(rep.conclusion)}</p>"
 
     # Format references
     references_html = ""
     if rep.references:
         refs = "".join([
-            f"<li><strong>{r.title}</strong> ({r.publicationYear}). {', '.join(r.authors[:3])}. <em>{r.journalConference or r.source}</em></li>"
+            f"<li><strong>{escape(r.title)}</strong> ({r.publicationYear}). {escape(', '.join(r.authors[:3]))}. "
+            f"<em>{escape(r.journalConference or r.source)}</em></li>"
             for r in rep.references
         ])
         references_html = f"<h2>References</h2><ol>{refs}</ol>"
@@ -375,7 +419,7 @@ def build_html_report(inv: ResearchInvestigation) -> str:
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>ResearchLens — {inv.question}</title>
+  <title>ResearchLens — {question}</title>
   <style>
     body {{
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -404,15 +448,15 @@ def build_html_report(inv: ResearchInvestigation) -> str:
   </style>
 </head>
 <body>
-  <h1>{inv.question}</h1>
+  <h1>{question}</h1>
   <div class="meta-box">
-    <strong>Date:</strong> {created} &nbsp;|&nbsp;
-    <strong>Confidence:</strong> {inv.research_confidence} &nbsp;|&nbsp;
-    <strong>Citation Integrity:</strong> {inv.citation_integrity}% &nbsp;|&nbsp;
+    <strong>Date:</strong> {escape(created)} &nbsp;|&nbsp;
+    <strong>Confidence:</strong> {escape(inv.research_confidence)} &nbsp;|&nbsp;
+    <strong>Citation Integrity:</strong> {escape(_format_integrity_display(inv))} &nbsp;|&nbsp;
     <strong>Papers Analyzed:</strong> {inv.papersAnalyzed}
   </div>
   <h2>Executive Summary</h2>
-  <p>{rep.executiveSummary}</p>
+  <p>{escape(rep.executiveSummary)}</p>
   {comp_html}
   {findings_html}
   {limitations_html}
@@ -447,6 +491,7 @@ def _run_pipeline_worker(job_id: str) -> None:
         logger.info("[Streamlit Worker] Finished job %s", job_id)
     except Exception as exc:
         logger.exception("[Streamlit Worker] Pipeline failed for job %s: %s", job_id, exc)
+        db.rollback()
         job = db.query(ResearchJob).filter(ResearchJob.id == job_id).first()
         if job:
             job.status = "failed"
@@ -465,6 +510,13 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+try:
+    init_database()
+except Exception:
+    logger.exception("Database initialization failed")
+    st.error("ResearchLens could not initialize its database.")
+    st.stop()
 
 # Custom Styling
 st.markdown(
@@ -908,7 +960,7 @@ with tab_research:
                 )
             with m3:
                 st.markdown(
-                    f'<div class="metric-card"><div class="metric-label">Citation Integrity</div><div class="metric-value">{investigation.citation_integrity}%</div></div>',
+                    f'<div class="metric-card"><div class="metric-label">Citation Integrity</div><div class="metric-value">{escape(_format_integrity_display(investigation))}</div></div>',
                     unsafe_allow_html=True,
                 )
             with m4:
@@ -1030,9 +1082,9 @@ with tab_research:
                     st.subheader("Executive Summary")
                     st.markdown(rep.executiveSummary)
 
-                    # Comparison Table if available
+                    # Literature Inventory & Evidence-Backed Method Comparison
                     if rep.comparisonTable:
-                        st.subheader("Methodological Comparison")
+                        st.subheader("Literature Inventory")
                         table_data = []
                         for row in rep.comparisonTable:
                             table_data.append({
@@ -1042,6 +1094,23 @@ with tab_research:
                                 "Citations": row.citationCount or "—",
                             })
                         st.dataframe(table_data, use_container_width=True)
+
+                    if getattr(rep, "method_comparison", None):
+                        st.subheader("Evidence-Backed Method Comparison")
+                        mc_rows = [
+                            {
+                                "Method / Objective": m.method,
+                                "Mechanism": m.mechanism,
+                                "Reported Performance": m.reported_result,
+                                "External Tools": m.external_tools,
+                                "Failure Modes": m.failure_modes,
+                                "Benchmark Scope": m.benchmark,
+                                "Source Type": m.source_type,
+                                "Citations": m.citation_id,
+                            }
+                            for m in rep.method_comparison
+                        ]
+                        st.dataframe(mc_rows, use_container_width=True)
 
                     # Findings Sections
                     if rep.findings:
@@ -1056,7 +1125,7 @@ with tab_research:
                                             badge_color = "#065F46" if c.status == CitationStatus.VERIFIED else "#92400E"
                                             cite_badges.append(
                                                 f"<span style='background-color:{badge_color};color:#FFF;padding:2px 6px;border-radius:4px;font-size:0.75rem;'>"
-                                                f"[{c.badgeNumber}] {c.paperTitle} (p.{c.page})</span>"
+                                                f"[{c.badgeNumber}] {escape(c.paperTitle)} ({escape(_format_citation_location(c))})</span>"
                                             )
                                         st.markdown(" ".join(cite_badges), unsafe_allow_html=True)
 
@@ -1070,16 +1139,27 @@ with tab_research:
                         st.subheader("Conclusion")
                         st.markdown(rep.conclusion)
 
-                    # References
-                    if rep.references:
-                        st.subheader("References")
-                        for idx, ref in enumerate(rep.references, 1):
+                    # References vs Sources Consulted
+                    cited_refs = getattr(rep, "cited_references", None) or rep.references
+                    if cited_refs:
+                        st.subheader("References (Cited)")
+                        for idx, ref in enumerate(cited_refs, 1):
                             authors_fmt = ", ".join(ref.authors[:3]) + (" et al." if len(ref.authors) > 3 else "")
                             ext_link = ref.pdfUrl or (f"https://doi.org/{ref.doi}" if ref.doi else "")
                             link_md = f" [[Link]({ext_link})]" if ext_link else ""
                             st.markdown(
                                 f"{idx}. **{ref.title}** ({ref.publicationYear}). {authors_fmt}. *{ref.journalConference or ref.source}*.{link_md}"
                             )
+
+                    if getattr(rep, "sources_consulted", None):
+                        with st.expander(f"Sources Consulted ({len(rep.sources_consulted)} uncited background papers)", expanded=False):
+                            for ref in rep.sources_consulted:
+                                authors_fmt = ", ".join(ref.authors[:3]) + (" et al." if len(ref.authors) > 3 else "")
+                                st.markdown(f"- **{ref.title}** ({ref.publicationYear}). {authors_fmt}. *{ref.journalConference or ref.source}*.")
+
+                    if getattr(rep, "evidence_appendix", None):
+                        with st.expander(f"Evidence Appendix ({len(rep.evidence_appendix)} traceable claims)", expanded=False):
+                            st.dataframe([e.model_dump() for e in rep.evidence_appendix], use_container_width=True)
 
                     # Downloads
                     st.divider()
@@ -1145,7 +1225,7 @@ with tab_research:
                         with st.expander(f"Citation [{cite.badgeNumber}]: {cite.claim[:90]}...", expanded=False):
                             st.markdown(f"**Assertion:** {cite.claim}")
                             st.markdown(f"**Verdict:** {badge_html}", unsafe_allow_html=True)
-                            st.markdown(f"**Source Paper:** *{cite.paperTitle}* ({cite.year}) — Page {cite.page}")
+                            st.markdown(f"**Source Paper:** *{cite.paperTitle}* ({cite.year}) — {_format_citation_location(cite)}")
                             st.markdown("**Verbatim Source Passage:**")
                             st.info(f'"{cite.passage}"')
 
@@ -1154,8 +1234,8 @@ with tab_research:
                                 for a in cite.atomicClaims:
                                     a_badge = render_verdict_badge(a.verdict.value)
                                     st.markdown(
-                                        f"- {a_badge} **Assertion:** {a.atomicClaim} *(Confidence: {a.confidence:.2f})*\n"
-                                        f"  - *Matched Premise:* \"{a.matchedSentence}\"",
+                                        f"- {a_badge} **Assertion:** {escape(a.atomicClaim)} *(Confidence: {a.confidence:.2f})*\n"
+                                        f"  - *Matched Premise:* \"{escape(a.matchedSentence)}\"",
                                         unsafe_allow_html=True,
                                     )
                 else:
@@ -1279,9 +1359,10 @@ with tab_history:
             with col_del:
                 if st.button("Delete Selected Job", use_container_width=True):
                     job_to_del = db_h.query(ResearchJob).filter(ResearchJob.id == selected_job_to_load).first()
-                    if job_to_del:
-                        db_h.delete(job_to_del)
-                        db_h.commit()
+                    if job_to_del and job_to_del.status == "in_progress":
+                        st.warning("Wait for the investigation to finish before deleting it.")
+                    elif job_to_del:
+                        delete_investigation(db_h, job_to_del)
                         if st.session_state.get("current_job_id") == selected_job_to_load:
                             st.session_state.pop("current_job_id", None)
                         st.success(f"Deleted job {selected_job_to_load}")

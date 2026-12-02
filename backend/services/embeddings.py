@@ -33,7 +33,7 @@ except ImportError:
     torch = None  # type: ignore[assignment]
     F = None  # type: ignore[assignment]
 
-from ..config import settings
+from ..config import offline_evaluation, settings
 
 logger = logging.getLogger(__name__)
 
@@ -176,8 +176,8 @@ def get_model():
         try:
             from transformers import AutoTokenizer, AutoModel
             logger.info("[Embeddings] Trying embedding model: %s", model_name)
-            _tokenizer = AutoTokenizer.from_pretrained(model_name)
-            _model = AutoModel.from_pretrained(model_name)
+            _tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=offline_evaluation.get())
+            _model = AutoModel.from_pretrained(model_name, local_files_only=offline_evaluation.get())
             _model.eval()
             _active_model_name = model_name
 
@@ -214,7 +214,7 @@ def _pool(token_embeddings: torch.Tensor, attention_mask: torch.Tensor) -> torch
 
 def _embed_openai(texts: list[str]) -> Optional[np.ndarray]:
     """Call OpenAI text-embedding-3-small with dimensions=384 in batches of up to 100."""
-    if not settings.is_openai_configured:
+    if offline_evaluation.get() or not settings.is_openai_configured:
         return None
     try:
         import httpx

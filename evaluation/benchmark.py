@@ -52,6 +52,9 @@ import json
 import logging
 import sys
 import time
+import uuid
+from contextlib import nullcontext
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -60,22 +63,22 @@ root_dir = Path(__file__).resolve().parent.parent
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
+from backend.config import offline_evaluation
 from backend.models.schemas import Paper, ResearchDepth, ResearchSource
 from backend.services.paper_retrieval import retrieve_papers
 from backend.services.ranker import normalize_paper_title, rank_papers
+from datetime import datetime, timezone
 from evaluation.metrics import (
-    compute_citation_precision,
-    compute_citation_recall,
-    compute_evidence_precision,
-    compute_evidence_recall,
     compute_facet_coverage,
+    compute_graded_ndcg_at_k,
     compute_mrr,
-    compute_ndcg_at_k,
-    compute_pdf_success_rate,
+    compute_percentile_latencies,
+    compute_precision_at_k,
     compute_recall_at_k,
+    compute_recall_at_k_honest,
     compute_source_diversity,
-    compute_unsupported_claim_rate,
     extract_investigation_metrics,
+    format_metric_value,
     summarize_metrics,
 )
 
@@ -90,27 +93,86 @@ logging.basicConfig(
 
 # ─── Matching Helper ──────────────────────────────────────────────────────────
 
-def _matches_ground_truth(paper: Paper, item: Dict[str, Any]) -> bool:
-    """Return True if a candidate paper matches any expected ground-truth identifier."""
-    paper_arxiv = (getattr(paper, "arxiv_id", None) or "").lower().strip()
-    paper_id = (paper.id or "").lower().strip()
-    paper_doi = (paper.doi or "").lower().strip()
-    norm_title = normalize_paper_title(paper.title)
+def _gold_labels(item: Dict[str, Any]) -> Dict[str, tuple[float, set[str]]]:
+    """Return one relevance grade and a set of identifiers per labeled paper."""
+    labels = {}
+    if item.get("gold_papers"):
+        for paper in item["gold_papers"]:
+            canonical_id = (paper.get("canonical_id") or "").lower().strip()
+            title = normalize_paper_title(paper.get("title") or "")
+            aliases = {alias for alias in (canonical_id, f"title:{title}" if title else "") if alias}
+            if aliases:
+                labels[canonical_id or f"title:{title}"] = (float(paper.get("relevance", 2.0)), aliases)
+        return labels
 
-    for exp_arx in item.get("expected_arxiv", []):
-        if exp_arx and (exp_arx.lower() in paper_arxiv or exp_arx.lower() in paper_id):
-            return True
+    # Legacy dataset lists identifiers in paper order.
+    for arxiv_id, doi, title in zip_longest(
+        item.get("expected_arxiv", []), item.get("expected_dois", []), item.get("expected_titles", []), fillvalue=""
+    ):
+        title = normalize_paper_title(title)
+        aliases = [f"{prefix}:{value.lower().strip()}" for prefix, value in (
+            ("arxiv", arxiv_id), ("doi", doi), ("title", title),
+        ) if value]
+        if aliases:
+            labels[aliases[0]] = (2.0 if arxiv_id or doi else 1.0, set(aliases))
+    return labels
 
-    for exp_doi in item.get("expected_dois", []):
-        if exp_doi and exp_doi.lower() == paper_doi:
-            return True
 
-    for exp_t in item.get("expected_titles", []):
-        norm_exp = normalize_paper_title(exp_t)
-        if norm_exp and (norm_exp in norm_title or norm_title in norm_exp):
-            return True
+def _match_gold_key(paper: Paper, labels: Dict[str, tuple[float, set[str]]]) -> str:
+    from backend.services.ranker import _extract_arxiv_id, _extract_doi
 
-    return False
+    paper_id = (paper.canonical_id or paper.id).lower().strip()
+    arxiv_id = _extract_arxiv_id(paper) or ""
+    doi = _extract_doi(paper) or paper.doi
+    identifiers = {paper_id, f"arxiv:{arxiv_id.lower()}", f"doi:{doi.lower().strip()}"}
+    for key, (_, aliases) in labels.items():
+        if identifiers & aliases:
+            return key
+    title_alias = f"title:{normalize_paper_title(paper.title)}"
+    return next((key for key, (_, aliases) in labels.items() if title_alias in aliases), paper_id)
+
+
+def _score_retrieval(papers: list[Paper], item: Dict[str, Any]) -> tuple[dict, dict, Optional[int]]:
+    labels = _gold_labels(item)
+    grades = {key: grade for key, (grade, _) in labels.items()}
+    targets = {key for key, grade in grades.items() if grade > 0}
+    ranked_ids = [_match_gold_key(paper, labels) for paper in papers]
+    ndcg = compute_graded_ndcg_at_k(ranked_ids, grades, k=10)
+    scores = {
+        "recall_at_5": round(compute_recall_at_k(ranked_ids, targets, k=5), 4),
+        "recall_at_10": round(compute_recall_at_k(ranked_ids, targets, k=10), 4),
+        "mrr": round(compute_mrr(ranked_ids, targets), 4),
+        "ndcg_at_10": ndcg or 0.0,
+    }
+    detailed = {
+        "precision_at_10": compute_precision_at_k(ranked_ids, targets, k=10),
+        "recall_at_10_honest": compute_recall_at_k_honest(ranked_ids, targets, k=10),
+        "graded_ndcg_at_10": ndcg,
+        "gold_ids": sorted(targets),
+        "ranked_paper_ids": ranked_ids[:10],
+    }
+    hit_rank = next((rank for rank, paper_id in enumerate(ranked_ids, 1) if paper_id in targets), None)
+    return scores, detailed, hit_rank
+
+
+def verify_release_gate(summary: Dict[str, Any]) -> List[str]:
+    """Validate summary benchmark report against release gate invariants."""
+    failures: List[str] = []
+    if not summary.get("manifest"):
+        failures.append("Missing RunManifest metadata in benchmark summary.")
+    if not summary.get("query_results"):
+        failures.append("No benchmark queries were evaluated.")
+    for row in summary.get("query_results", []):
+        v2 = row.get("v2_metrics") or {}
+        if row.get("error"):
+            failures.append(f"Query '{row.get('id')}' failed to execute.")
+        if row.get("audit_passed", v2.get("audit_passed")) is False:
+            failures.append(f"Query '{row.get('id')}' failed final post-generation audit.")
+        if row.get("evaluation_mode") == "end_to_end":
+            denom = (v2.get("confusion_counts") or {}).get("audited", 0)
+            if denom == 0 and v2.get("citation_validity") not in (None, "N/A"):
+                failures.append(f"Query '{row.get('id')}' reported non-N/A citation validity on 0 audited claims.")
+    return failures
 
 
 # ─── Benchmark Runner ─────────────────────────────────────────────────────────
@@ -120,35 +182,44 @@ async def run_benchmark(
     max_items: int = 10,
     question_type_filter: Optional[str] = None,
     difficulty_filter: Optional[str] = None,
+    split_filter: Optional[str] = None,
     e2e: bool = False,
     offline: bool = False,
+    output_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Run the formal benchmark and return a complete metrics summary dict.
+    """Run the formal benchmark and return a complete metrics summary + RunManifest dict."""
+    from langsmith import tracing_context
 
-    Args:
-        dataset_path:         Path to the labeled ground-truth JSON dataset.
-        max_items:            Maximum number of questions to evaluate.
-        question_type_filter: If set, only evaluate questions with this type
-                              (factual_lookup | comparative | literature_review).
-        difficulty_filter:    If set, only evaluate questions with this difficulty
-                              (easy | medium | hard).
-        e2e:                  If True, run the complete end-to-end research workflow
-                              (PDF download, text extraction, NLI claim verification,
-                              and report synthesis) to compute genuine evidence & citation metrics.
-        offline:              If True, rely strictly on local search/paper caches to prevent
-                              external rate limits (HTTP 429) during rapid testing.
-    """
+    token = offline_evaluation.set(offline)
+    try:
+        with tracing_context(enabled=False) if offline else nullcontext():
+            return await _run_benchmark(
+                dataset_path, max_items, question_type_filter, difficulty_filter,
+                split_filter, e2e, offline, output_path,
+            )
+    finally:
+        offline_evaluation.reset(token)
+
+
+async def _run_benchmark(
+    dataset_path: Optional[str], max_items: int, question_type_filter: Optional[str],
+    difficulty_filter: Optional[str], split_filter: Optional[str], e2e: bool,
+    offline: bool, output_path: Optional[Path],
+) -> Dict[str, Any]:
     if dataset_path is None:
         dataset_path = str(Path(__file__).resolve().parent / "dataset.json")
 
     with open(dataset_path, "r", encoding="utf-8") as f:
-        dataset: List[Dict[str, Any]] = json.load(f)
+        raw_data = json.load(f)
+    dataset: List[Dict[str, Any]] = raw_data.get("items", []) if isinstance(raw_data, dict) else list(raw_data)
 
     # Apply optional filters
     if question_type_filter:
-        dataset = [d for d in dataset if d.get("question_type") == question_type_filter]
+        dataset = [d for d in dataset if d.get("question_type") == question_type_filter or d.get("category") == question_type_filter]
     if difficulty_filter:
         dataset = [d for d in dataset if d.get("difficulty") == difficulty_filter]
+    if split_filter:
+        dataset = [d for d in dataset if d.get("split") == split_filter]
 
     items_to_run = dataset[:max_items]
 
@@ -163,7 +234,7 @@ async def run_benchmark(
     if difficulty_filter:
         print(f"Difficulty:    {difficulty_filter}")
     if offline:
-        print("Mode:          OFFLINE (Cache-prioritized)")
+        print("Mode:          OFFLINE (Cached sources and local models)")
     print()
 
     sources = [ResearchSource.ARXIV, ResearchSource.SEMANTIC_SCHOLAR, ResearchSource.OPENALEX]
@@ -183,21 +254,16 @@ async def run_benchmark(
         print(f"  Query:   \"{q}\"")
 
         t0 = time.perf_counter()
-        pdf_successes = 0
-        pdf_attempts = 0
+        error = None
 
         try:
             if e2e:
                 # ── E2E Mode: Run Full Pipeline (PDF Extraction + NLI + Synthesis) ──
-                from backend.models.database import SessionLocal, create_tables, ResearchJob
+                from backend.models.database import SessionLocal, create_tables, ResearchJob, PaperRecord
                 from backend.services.research_workflow import run_research_pipeline, job_to_investigation
 
                 create_tables()
-                db = SessionLocal()
-                bench_job_id = f"bench-eval-{q_id}"
-                db.query(ResearchJob).filter(ResearchJob.id == bench_job_id).delete()
-                db.commit()
-
+                bench_job_id = f"bench-eval-{uuid.uuid4().hex}"
                 job = ResearchJob(
                     id=bench_job_id,
                     question=q,
@@ -205,25 +271,40 @@ async def run_benchmark(
                     sources=json.dumps(["arXiv", "Semantic Scholar", "OpenAlex"]),
                     status="in_progress",
                 )
-                db.add(job)
-                db.commit()
-
-                await run_research_pipeline(bench_job_id, db)
-                db.refresh(job)
-                inv = job_to_investigation(job)
-                db.close()
+                with SessionLocal() as db:
+                    db.add(job)
+                    db.commit()
+                    try:
+                        await run_research_pipeline(bench_job_id, db)
+                        db.refresh(job)
+                        inv = job_to_investigation(job)
+                        papers_by_id = {
+                            record.id.split("::", 1)[-1]: record.to_paper()
+                            for record in db.query(PaperRecord).filter_by(job_id=bench_job_id)
+                        }
+                        ranked_papers = [
+                            papers_by_id[paper_id] for paper_id in (inv.debug or {}).get("ranked_paper_ids", [])
+                            if paper_id in papers_by_id
+                        ]
+                    finally:
+                        db.rollback()
+                        db.query(PaperRecord).filter_by(job_id=bench_job_id).delete()
+                        db.query(ResearchJob).filter_by(id=bench_job_id).delete()
+                        db.commit()
 
                 latency = time.perf_counter() - t0
                 metrics = extract_investigation_metrics(inv, item, latency_seconds=latency)
-
-                hit_rank = 1 if metrics.get("evidence_recall", 0.0) > 0 else None
-                hit_str = f"Verified (integrity={getattr(inv, 'citation_integrity', 0)}%)"
-                ranked_papers = getattr(inv, "papers", []) or []
+                scores, retrieval_details, hit_rank = _score_retrieval(ranked_papers, item)
+                metrics.update(scores)
+                metrics["v2_metrics"].update(retrieval_details)
+                candidates_found = inv.papersAnalyzed
+                if inv.status in ("failed", "generation_error"):
+                    error = inv.failure_reason or inv.status
 
                 print(
                     f"  Status={inv.status}  Claims: {inv.verified_claims}/{inv.candidate_claims} verified  "
                     f"Integrity={inv.citation_integrity}%  Coverage={inv.evidence_coverage}%  "
-                    f"Facets={metrics['facet_coverage']:.2f}  Latency={latency:.2f}s"
+                    f"Facets={format_metric_value(metrics['facet_coverage'])}  Latency={latency:.2f}s"
                 )
                 print()
 
@@ -267,70 +348,46 @@ async def run_benchmark(
                     depth=ResearchDepth.STANDARD,
                     anchor_paper=anchor_paper,
                 )
+                candidates_found = len(ranked_papers)
                 latency = time.perf_counter() - t0
 
-                # PDF resolution tracking
-                for p in ranked_papers:
-                    if getattr(p, "pdfUrl", None):
-                        pdf_attempts += 1
-                        if not getattr(p, "is_abstract_only", True):
-                            pdf_successes += 1
-
-                # Map candidates to ground-truth identifiers
-                ground_truth_keys = set(
-                    item.get("expected_arxiv", [])
-                    + item.get("expected_dois", [])
-                    + [normalize_paper_title(t) for t in item.get("expected_titles", [])]
-                )
-                target_key = list(ground_truth_keys)[0] if ground_truth_keys else "target"
-                target_set = {target_key}
-
-                ranked_ids: List[str] = []
-                for p in ranked_papers:
-                    if _matches_ground_truth(p, item):
-                        ranked_ids.append(target_key)
-                    else:
-                        ranked_ids.append(p.id)
-
-                # Retrieval metrics
-                rec_5  = compute_recall_at_k(ranked_ids, target_set, k=5)
-                rec_10 = compute_recall_at_k(ranked_ids, target_set, k=10)
-                mrr    = compute_mrr(ranked_ids, target_set)
-                ndcg   = compute_ndcg_at_k(ranked_ids, target_set, k=10)
-
-                # Facet coverage across top retrieved candidate texts
+                scores, retrieval_details, hit_rank = _score_retrieval(ranked_papers, item)
                 abstracts_text = " ".join([f"{p.title} {p.abstract or ''}" for p in ranked_papers[:10]])
                 facet_cov = compute_facet_coverage(abstracts_text, item.get("expected_facets", []))
 
-                source_diversity = compute_source_diversity([p.id for p in ranked_papers[:10]])
-                pdf_success_rate = compute_pdf_success_rate(pdf_successes, pdf_attempts)
+                source_diversity = compute_source_diversity([getattr(p, "canonical_id", None) or p.id for p in ranked_papers[:10]])
 
-                hit_rank = next(
-                    (r for r, rid in enumerate(ranked_ids, start=1) if rid in target_set),
-                    None,
-                )
                 hit_str = f"Rank #{hit_rank}" if hit_rank else "Not in top results"
 
                 metrics = summarize_metrics(
-                    recall_5=rec_5,
-                    recall_10=rec_10,
-                    mrr=mrr,
-                    ndcg_10=ndcg,
+                    recall_5=scores["recall_at_5"],
+                    recall_10=scores["recall_at_10"],
+                    mrr=scores["mrr"],
+                    ndcg_10=scores["ndcg_at_10"],
                     evidence_precision=1.0 if hit_rank else 0.0,
-                    evidence_recall=rec_5,
-                    citation_precision=1.0,
-                    citation_recall=1.0,
+                    evidence_recall=scores["recall_at_5"],
+                    citation_precision=0.0,
+                    citation_recall=0.0,
                     unsupported_claim_rate=0.0,
                     source_diversity=source_diversity,
-                    pdf_success_rate=pdf_success_rate,
+                    pdf_success_rate=0.0,
                     latency_seconds=latency,
                     facet_coverage=facet_cov,
                 )
+                metrics["v2_metrics"] = {
+                    **retrieval_details,
+                    "full_text_success_rate": None,
+                    "confusion_counts": {},
+                    "final_claim_links": [],
+                }
+                metrics["pdf_success_rate"] = None
+                if not ranked_papers or not item.get("expected_facets"):
+                    metrics["facet_coverage"] = None
 
                 print(
-                    f"  Recall@5={rec_5:.2f}  Recall@10={rec_10:.2f}  "
-                    f"MRR={mrr:.2f}  NDCG@10={ndcg:.2f}  "
-                    f"Hit={hit_str}  Facets={facet_cov:.2f}  "
+                    f"  Recall@5={scores['recall_at_5']:.2f}  Recall@10={scores['recall_at_10']:.2f}  "
+                    f"MRR={scores['mrr']:.2f}  NDCG@10={scores['ndcg_at_10']:.2f}  "
+                    f"Hit={hit_str}  Facets={format_metric_value(metrics['facet_coverage'])}  "
                     f"Candidates={len(ranked_papers)}  Latency={latency:.2f}s"
                 )
                 print()
@@ -347,17 +404,25 @@ async def run_benchmark(
                 facet_coverage=0.0,
             )
             hit_rank = None
-            ranked_papers = []
+            candidates_found = 0
+            error = str(exc) or type(exc).__name__
             print(f"  ERROR: {exc}\n")
 
+        v2m = metrics.pop("v2_metrics", {}) if isinstance(metrics, dict) else {}
         results.append({
-            "id":              q_id,
-            "question":        q,
-            "domain":          domain,
-            "question_type":   q_type,
-            "difficulty":      difficulty,
-            "candidates_found": len(locals().get("ranked_papers", [])),
-            "hit_rank":        hit_rank,
+            "id":               q_id,
+            "split":            item.get("split", "unspecified"),
+            "category":         item.get("category", q_type),
+            "question":         q,
+            "domain":           domain,
+            "question_type":    q_type,
+            "difficulty":       difficulty,
+            "evaluation_mode":  "end_to_end" if e2e else "retrieval_ranking",
+            "candidates_found": candidates_found,
+            "hit_rank":         hit_rank,
+            "error":            error,
+            "audit_passed":     v2m.get("audit_passed"),
+            "v2_metrics":       v2m,
             **metrics,
         })
 
@@ -369,31 +434,61 @@ async def run_benchmark(
         vals = [r[key] for r in results if isinstance(r.get(key), (int, float))]
         return sum(vals) / len(vals) if vals else 0.0
 
+    def _mean_v2(key: str) -> Optional[float]:
+        vals = [r.get("v2_metrics", {}).get(key) for r in results if isinstance(r.get("v2_metrics", {}).get(key), (int, float))]
+        return round(sum(vals) / len(vals), 4) if vals else None
+
+    def _mean_observed(key: str) -> Optional[float]:
+        values = [row[key] for row in results if row[key] is not None and not row["error"]]
+        return round(sum(values) / len(values), 4) if values else None
+
+    lat_pct = compute_percentile_latencies([r.get("latency_seconds", 0.0) for r in results])
+    manifest = {
+        "benchmark_timestamp": datetime.now(timezone.utc).isoformat(),
+        "dataset_path": dataset_path,
+        "evaluation_mode": "end_to_end" if e2e else "retrieval_ranking",
+        "split_filter": split_filter,
+        "queries_evaluated": n,
+        "offline": offline,
+    }
+
     summary = {
         "dataset_path":            dataset_path,
         "evaluation_mode":         "end_to_end" if e2e else "retrieval_ranking",
+        "split_filter":            split_filter,
         "queries_evaluated":       n,
+        "queries_failed":          sum(bool(row["error"]) for row in results),
         "question_type_filter":    question_type_filter,
         "difficulty_filter":       difficulty_filter,
         "total_duration_seconds":  round(total_duration, 2),
         # Retrieval
         "mean_recall_at_5":        round(_mean("recall_at_5"), 4),
         "mean_recall_at_10":       round(_mean("recall_at_10"), 4),
+        "mean_precision_at_10":    _mean_v2("precision_at_10"),
         "mean_mrr":                round(_mean("mrr"), 4),
         "mean_ndcg_at_10":         round(_mean("ndcg_at_10"), 4),
+        "mean_graded_ndcg_at_10":  _mean_v2("graded_ndcg_at_10"),
         # Grounding & Evidence
         "mean_evidence_precision": round(_mean("evidence_precision"), 4),
         "mean_evidence_recall":    round(_mean("evidence_recall"), 4),
-        "mean_facet_coverage":     round(_mean("facet_coverage"), 4),
+        "mean_facet_coverage":     _mean_observed("facet_coverage"),
+        "mean_objective_coverage": _mean_v2("objective_coverage"),
         # Citation & Integrity
         "mean_citation_precision": round(_mean("citation_precision"), 4),
         "mean_citation_recall":    round(_mean("citation_recall"), 4),
+        "mean_citation_validity":  _mean_v2("citation_validity"),
+        "mean_full_text_share":    _mean_v2("full_text_claim_share"),
+        "mean_abstract_share":     _mean_v2("abstract_claim_share"),
         # Report quality
         "mean_unsupported_claim_rate": round(_mean("unsupported_claim_rate"), 4),
+        "mean_contradiction_rate": _mean_v2("contradiction_rate_v2"),
         "mean_source_diversity":   round(_mean("source_diversity"), 2),
         # Infrastructure
-        "mean_pdf_success_rate":   round(_mean("pdf_success_rate"), 4),
+        "mean_pdf_success_rate":   _mean_observed("pdf_success_rate"),
         "mean_latency_seconds":    round(_mean("latency_seconds"), 2),
+        "p50_latency_seconds":     lat_pct["p50"],
+        "p95_latency_seconds":     lat_pct["p95"],
+        "manifest":                manifest,
         # Per-query results
         "query_results":           results,
     }
@@ -415,7 +510,7 @@ async def run_benchmark(
     print("  EVIDENCE & GROUNDING METRICS")
     print(f"    Mean Evidence Precision: {summary['mean_evidence_precision']:.3f}  ({summary['mean_evidence_precision']*100:.1f}%)")
     print(f"    Mean Evidence Recall:    {summary['mean_evidence_recall']:.3f}  ({summary['mean_evidence_recall']*100:.1f}%)")
-    print(f"    Mean Facet Coverage:     {summary['mean_facet_coverage']:.3f}  ({summary['mean_facet_coverage']*100:.1f}%)")
+    print(f"    Mean Facet Coverage:     {format_metric_value(summary['mean_facet_coverage'])}")
     print()
     print("  CITATION & REPORT QUALITY")
     print(f"    Mean Citation Precision: {summary['mean_citation_precision']:.3f}  ({summary['mean_citation_precision']*100:.1f}%)")
@@ -424,13 +519,13 @@ async def run_benchmark(
     print(f"    Mean Source Diversity:   {summary['mean_source_diversity']:.1f}  (distinct papers cited)")
     print()
     print("  INFRASTRUCTURE")
-    print(f"    Mean PDF Success Rate:   {summary['mean_pdf_success_rate']:.3f}")
+    print(f"    Mean PDF Success Rate:   {format_metric_value(summary['mean_pdf_success_rate'])}")
     print(f"    Mean Latency:            {summary['mean_latency_seconds']:.2f}s")
     print("=" * 80)
 
     # ── Write JSON report ─────────────────────────────────────────────────────
     report_filename = "benchmark_e2e_report.json" if e2e else "benchmark_report.json"
-    report_path = Path(__file__).resolve().parent / report_filename
+    report_path = output_path or Path(__file__).resolve().parent / report_filename
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     print(f"\nDetailed metrics written to: {report_path}\n")
@@ -464,25 +559,37 @@ def _parse_args() -> argparse.Namespace:
         help="Filter to a specific difficulty level.",
     )
     parser.add_argument(
+        "--split", default=None,
+        choices=["dev", "calibration", "test"],
+        help="Filter dataset to a specific topic-grouped split.",
+    )
+    parser.add_argument(
         "--e2e", action="store_true", default=False,
         help="Run full end-to-end research workflow (PDF extraction, NLI verification, report synthesis).",
     )
     parser.add_argument(
         "--offline", action="store_true", default=False,
-        help="Run in offline mode prioritizing cached search queries and papers.",
+        help="Use cached searches, cached PDFs, and local models without network requests.",
     )
+    parser.add_argument("--output", type=Path, help="Write results to this JSON file.")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    asyncio.run(
+    summary = asyncio.run(
         run_benchmark(
             dataset_path=args.dataset,
             max_items=args.max_items,
             question_type_filter=args.question_type,
             difficulty_filter=args.difficulty,
+            split_filter=args.split,
             e2e=args.e2e,
             offline=args.offline,
+            output_path=args.output,
         )
     )
+    gate_failures = verify_release_gate(summary)
+    for failure in gate_failures:
+        print(f"Benchmark failure: {failure}", file=sys.stderr)
+    sys.exit(1 if gate_failures else 0)

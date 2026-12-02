@@ -20,6 +20,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.engine import make_url
 
 # ── Logging setup ──────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -64,7 +65,7 @@ except (ImportError, ValueError):
 async def lifespan(app: FastAPI):
     logger.info("=== ResearchLens Backend starting ===")
     logger.info("S2 key loaded: %s", bool(settings.SEMANTIC_SCHOLAR_API_KEY.strip()))
-    logger.info("Database: %s", settings.DATABASE_URL)
+    logger.info("Database backend: %s", make_url(settings.DATABASE_URL).get_backend_name())
     logger.info("OpenAI configured: %s (model: %s)", settings.is_openai_configured, settings.OPENAI_MODEL)
     logger.info("Gemini configured: %s", settings.is_gemini_configured)
     logger.info("NLI model: %s", settings.NLI_MODEL)
@@ -196,6 +197,7 @@ app.include_router(direct_router)
 # ── Health check ───────────────────────────────────────────────────────────────
 @app.get("/health", tags=["health"])
 async def health():
+    database_url = make_url(settings.DATABASE_URL)
     return {
         "status": "ok",
         "llm_provider": settings.LLM_PROVIDER,
@@ -206,7 +208,7 @@ async def health():
         "qwen_configured": settings.is_qwen_configured,
         "nli_model": settings.NLI_MODEL,
         "embedding_model": settings.EMBEDDING_MODEL,
-        "database": settings.DATABASE_URL.split("///")[-1],
+        "database": database_url.database if database_url.get_backend_name() == "sqlite" else database_url.get_backend_name(),
     }
 
 

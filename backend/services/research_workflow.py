@@ -28,16 +28,21 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..models.database import ResearchJob, PaperRecord
 from ..models.schemas import (
+    AcquisitionRecord,
+    AuditResult,
     Citation,
     CitationStatus,
+    DiagnosticCounters,
     EntailmentVerdict,
     IntegrityMetrics,
+    ObjectiveCoverage,
     Paper,
     PipelineStep,
     ResearchDepth,
     ResearchInvestigation,
     ResearchReport,
     ResearchSource,
+    RunManifest,
     StageStat,
 )
 from .paper_retrieval import (
@@ -46,11 +51,14 @@ from .paper_retrieval import (
     enrich_papers_with_openalex,
     get_and_clear_retrieval_errors,
     get_and_clear_s2_call_records,
+    get_provider_telemetry,
     get_source_status,
     reset_retrieval_session,
+    retrieval_session,
 )
 from .ranker import rank_papers, select_anchor_paper, normalize_paper_title, filter_and_deduplicate
-from .pdf_extractor import extract_papers_batch
+from .pdf_extractor import build_diagnostic_counters, extract_papers_batch, extract_passages_with_telemetry
+_default_extract_papers_batch = extract_papers_batch
 from .vector_store import VectorStore
 from .evidence import extract_and_verify_evidence
 from .local_llm_service import synthesize_report
@@ -419,14 +427,18 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
                 job.set_stage_stats(accumulated_state.get("stage_stats", []))
                 db.commit()
 
-            elif node_name == "write_report":
+            elif node_name in ("write_report", "final_audit", "repair_report"):
                 _advance_step(pipeline, "step-6", "step-7")
+                job.set_pipeline(pipeline)
+                job.set_stage_stats(accumulated_state.get("stage_stats", []))
+                db.commit()
+
+            elif node_name == "publish_telemetry":
                 _advance_step(pipeline, "step-7", None)
                 job.set_pipeline(pipeline)
 
                 report = accumulated_state.get("report")
                 citations = accumulated_state.get("citations", [])
-                verified = accumulated_state.get("verified", [])
                 ranked_papers = accumulated_state.get("ranked_papers", [])
 
                 metrics = _compute_metrics(citations, report) if report else None
@@ -448,6 +460,8 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
 
                 if report:
                     job.set_report(report.model_dump())
+                else:
+                    job.report_json = None
                 job.set_debug(accumulated_state.get("debug_info", {}))
                 job.set_stage_stats(accumulated_state.get("stage_stats", []))
                 db.commit()
@@ -459,6 +473,10 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
 
     except Exception as exc:
         logger.exception("[Pipeline:LangGraph] Job %s failed with exception: %s", job_id, exc)
+        db.rollback()
+        job = db.get(ResearchJob, job_id)
+        if job is None:
+            return
         job.status = "failed"
         job.error_message = str(exc)
         job.failure_reason = f"Execution error: {exc}"
@@ -474,10 +492,11 @@ async def run_research_pipeline(job_id: str, db: Session) -> None:
     Main async research pipeline orchestrator.
     Routes to LangGraph state machine by default (or legacy pipeline if disabled).
     """
-    if getattr(settings, "USE_LANGGRAPH", True):
-        await run_langgraph_research_pipeline(job_id, db)
-    else:
-        await run_legacy_research_pipeline(job_id, db)
+    with retrieval_session():
+        if getattr(settings, "USE_LANGGRAPH", True):
+            await run_langgraph_research_pipeline(job_id, db)
+        else:
+            await run_legacy_research_pipeline(job_id, db)
 
 
 async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
@@ -680,16 +699,36 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
         # ─── Phase 4: PDF Extraction & Passage Chunking ───────────────────────
         t0 = time.time()
         logger.info("[Pipeline] Stage 4: Extracting full-text & chunking passages for %d papers...", len(ranked_papers))
-        enriched_papers = await extract_papers_batch(ranked_papers, max_workers=settings.MAX_PDF_WORKERS)
+        if extract_papers_batch is not _default_extract_papers_batch:
+            enriched_papers = await extract_papers_batch(ranked_papers, max_workers=settings.MAX_PDF_WORKERS)
+            acquisition_records = []
+        else:
+            enriched_papers, acquisition_records = await extract_passages_with_telemetry(
+                ranked_papers, max_workers=settings.MAX_PDF_WORKERS
+            )
         
         passages_total = sum(len(p.passages or []) for p in enriched_papers)
         full_text_count = sum(1 for p in enriched_papers if len(p.passages or []) > 0 and not getattr(p, "is_abstract_only", False))
+        abstract_only_count = sum(1 for p in enriched_papers if len(p.passages or []) > 0 and getattr(p, "is_abstract_only", False))
         job.passages_total = passages_total
         debug_info["passages_total"] = passages_total
         debug_info["full_text_papers"] = full_text_count
+        debug_info["abstract_only_papers"] = abstract_only_count
+        debug_info["provider_telemetry"] = get_provider_telemetry()
+        if acquisition_records:
+            debug_info["acquisition_records"] = [r.model_dump() for r in acquisition_records]
+            diag_counters = build_diagnostic_counters(
+                discovered=int(debug_info.get("papers_discovered", len(ranked_papers))),
+                unique_papers=deduped_candidates,
+                relevant_papers=enriched_papers,
+                acquisition_records=acquisition_records,
+                provider_status=get_source_status(),
+            )
+            debug_info["diagnostic_counters"] = diag_counters.model_dump()
         debug_info["passages_per_paper"] = {
             p.title[:60]: len(p.passages or []) for p in enriched_papers
         }
+        debug_info["ranked_paper_ids"] = [paper.id for paper in enriched_papers]
         record_stage("pdf_extraction", t0, in_count=len(ranked_papers), out_count=passages_total)
 
         # Persist papers and passages into DB
@@ -900,14 +939,33 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
         job.potential_conflicts = metrics.potentialConflicts
         job.citation_coverage = metrics.citationCoverage  # BUG-06 fix: was never written to DB
         job.uncited_sentences = metrics.uncitedSentences  # persist uncited sentence count
-        # B7: Validation Gate — only run on substantive reports with findings content.
-        # Skipping empty/insufficient-evidence reports avoids false citation warnings.
-        from .report_validator import validate_report
+        # B7: Post-Generation Audit & Validation Gate — only on substantive reports with findings.
+        from .report_validator import audit_final_report, repair_final_report, validate_report
         has_findings_content = bool(report.findings and any(
             s.paragraphs for s in report.findings
         ))
         if has_findings_content:
+            max_rep = int(getattr(settings, "MAX_REPAIRS", 2) or 0)
+            rep_idx = 0
+            audit_res, failed_items = audit_final_report(report, citations, papers=enriched_papers)
+            while not audit_res.passed and failed_items and rep_idx < max_rep:
+                report, actions = repair_final_report(
+                    report, failed_items, citations, final_strip=(rep_idx + 1 >= max_rep)
+                )
+                rep_idx += 1
+                audit_res, failed_items = audit_final_report(report, citations, papers=enriched_papers)
+                audit_res.repaired_actions.extend(actions)
+            if not audit_res.passed and failed_items:
+                report, strip_actions = repair_final_report(report, failed_items, citations, final_strip=True)
+                audit_res, failed_items = audit_final_report(report, citations, papers=enriched_papers)
+                audit_res.repaired_actions.extend(strip_actions)
+            report.audit_frozen = True
+            debug_info["post_audit"] = audit_res.model_dump()
+            debug_info["repair_count"] = rep_idx
+
             val_errors = validate_report(report)
+            if not audit_res.passed:
+                val_errors.extend(audit_res.issues or audit_res.text_hygiene_issues or ["Final evidence audit failed."])
             if val_errors:
                 logger.error("[Pipeline] Report validation gate failed for job %s: %s", job_id, val_errors)
                 status = "generation_error"
@@ -922,7 +980,10 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
         else:
             logger.debug("[Pipeline] Skipping report validation gate — no findings content (job %s)", job_id)
 
-        job.set_report(report.model_dump())
+        if job.status == "generation_error":
+            job.report_json = None
+        else:
+            job.set_report(report.model_dump())
         job.set_debug(debug_info)
         db.commit()
 
@@ -933,6 +994,10 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
 
     except Exception as exc:
         logger.exception("[Pipeline] Job %s failed with exception: %s", job_id, exc)
+        db.rollback()
+        job = db.get(ResearchJob, job_id)
+        if job is None:
+            return
         job.status = "failed"
         job.error_message = str(exc)
         job.failure_reason = f"Execution error: {exc}"
@@ -964,11 +1029,11 @@ def job_to_investigation(job: ResearchJob) -> ResearchInvestigation:
     cand_claims = debug_blob.get("candidate_claims", total_claims)
     ev_coverage = round((job.verified_claims / max(1, cand_claims) * 100.0), 1) if cand_claims > 0 else 0.0
 
-    # 13 Required Coverage Metrics (Requirement 1)
+    # 13 Required Coverage Metrics (Requirement 1 & v2 Honest Provenance)
     papers_discovered = debug_blob.get("papers_discovered", job.total_papers)
     unique_papers = debug_blob.get("unique_papers", job.total_papers)
     relevant_papers = debug_blob.get("relevant_papers", job.papers_analyzed)
-    full_text_papers = debug_blob.get("full_text_papers", job.papers_analyzed)
+    full_text_papers = int(debug_blob.get("full_text_papers", 0) or 0)
     evidence_bearing_papers = debug_blob.get("evidence_bearing_papers", min(job.papers_analyzed, job.verified_claims))
     candidate_claims = cand_claims
     verified_claims = job.verified_claims
@@ -980,6 +1045,24 @@ def job_to_investigation(job: ResearchJob) -> ResearchInvestigation:
     source_status = debug_blob.get("source_status", {})
     concept_coverage = debug_blob.get("concept_coverage", {})
     retrieval_warnings = debug_blob.get("retrieval_errors", [])
+
+    rep_denom = getattr(report, "integrity_denominator", 0) if report else 0
+    rep_display = getattr(report, "integrity_display", None) if report else None
+    rep_def = getattr(report, "integrity_definition", "") if report else ""
+    ft_share = getattr(report, "full_text_claim_share", None) if report else None
+    ab_share = getattr(report, "abstract_claim_share", None) if report else None
+    if not rep_display:
+        rep_display = "N/A (0/0 eligible claims)" if rep_denom == 0 else f"{citation_integrity:.1f}%"
+
+    acq_objs = [AcquisitionRecord(**r) for r in (debug_blob.get("acquisition_records") or []) if isinstance(r, dict)]
+    diag_obj = DiagnosticCounters(**debug_blob["diagnostic_counters"]) if isinstance(debug_blob.get("diagnostic_counters"), dict) else None
+    cov_objs = {
+        str(k): ObjectiveCoverage(**v)
+        for k, v in (debug_blob.get("coverage_by_objective") or {}).items()
+        if isinstance(v, dict)
+    }
+    audit_obj = AuditResult(**debug_blob["post_audit"]) if isinstance(debug_blob.get("post_audit"), dict) else None
+    manifest_obj = RunManifest(**debug_blob["manifest"]) if isinstance(debug_blob.get("manifest"), dict) else None
 
     # Honest Research Confidence metric (Requirement 1 & 6)
     has_severe_retrieval_failure = bool(retrieval_warnings and unique_papers < 5 and evidence_bearing_papers <= 1)
@@ -1032,12 +1115,22 @@ def job_to_investigation(job: ResearchJob) -> ResearchInvestigation:
         contradicted_claims=contradicted_claims,
         insufficient_claims=insufficient_claims,
         citation_integrity=citation_integrity,
+        citation_integrity_display=rep_display,
+        integrity_definition=rep_def,
+        integrity_denominator=rep_denom,
+        full_text_claim_share=ft_share,
+        abstract_claim_share=ab_share,
         evidence_coverage=evidence_coverage,
         research_depth=research_depth,
         research_confidence=conf,
         source_status=source_status,
         concept_coverage=concept_coverage,
         retrieval_warnings=retrieval_warnings,
+        acquisition_records=acq_objs,
+        diagnostic_counters=diag_obj,
+        coverage_by_objective=cov_objs,
+        audit_results=audit_obj,
+        manifest=manifest_obj,
 
         uncitedSentences=job.uncited_sentences,
         passages_total=job.passages_total,

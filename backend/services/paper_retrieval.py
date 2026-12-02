@@ -18,12 +18,15 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Literal, Optional
 import httpx
 import uuid
 
-from ..config import settings
+from ..config import offline_evaluation, settings
 from ..models.schemas import Paper, ResearchDepth, ResearchSource
 from .query_planner import QueryPlan, plan_research_queries
 from .ranker import validate_title_guesses
@@ -100,13 +103,15 @@ async def generate_search_queries(question: str) -> list[str]:
     if not is_configured and getattr(settings, "GEMINI_API_KEY", "") and settings.GEMINI_API_KEY != "your_gemini_api_key_here":
         is_configured = True
 
-    if is_configured:
+    if is_configured and not offline_evaluation.get():
         try:
             import google.generativeai as genai
             genai.configure(api_key=settings.GEMINI_API_KEY)
             model = genai.GenerativeModel(getattr(settings, "GEMINI_MODEL", "gemini-1.5-flash"))
-            resp = model.generate_content(
-                f"Generate 3 academic search queries for this question: '{question}'. Return ONLY a JSON array of strings."
+            resp = await asyncio.to_thread(
+                model.generate_content,
+                f"Generate 3 academic search queries for this question: '{question}'. Return ONLY a JSON array of strings.",
+                request_options={"timeout": 20, "retry": None},
             )
             raw = resp.text.strip()
             if raw.startswith("```"):
@@ -192,7 +197,7 @@ def _get_cached_response(source: str, query: str) -> Optional[list[dict]]:
                 # Treat stored naive timestamp as UTC for comparison
                 if created_dt.tzinfo is None:
                     created_dt = created_dt.replace(tzinfo=timezone.utc)
-                if datetime.now(timezone.utc) - created_dt < timedelta(hours=24):
+                if offline_evaluation.get() or datetime.now(timezone.utc) - created_dt < timedelta(hours=24):
                     parsed = json.loads(raw_json)
                     if parsed:
                         logger.info("[Cache] Hit for %s: '%s'", source, query[:50])
@@ -249,65 +254,81 @@ class S2RateLimiter:
     """
     Process-wide mutual-exclusion rate limiter for Semantic Scholar:
     - Exactly ONE S2 call executing at any instant across the entire process.
-    - >= 1.25s spacing (with API key) or >= 3.0s (unauthenticated) from the end of the previous call.
+    - Spacing of 1s with an API key or 1.25s without one.
     - Honors Retry-After headers by shifting the next available window.
-    - Lazy per-event-loop lock ensures thread and multi-loop safety.
+    - A shared lock coordinates API and Streamlit event loops.
     """
     def __init__(self):
-        self._lock_inst: Optional[asyncio.Lock] = None
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock = threading.Lock()
         self._last_call_end = 0.0
 
-    def _get_lock(self) -> asyncio.Lock:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if self._lock_inst is None or self._loop != loop:
-            self._lock_inst = asyncio.Lock()
-            self._loop = loop
-        return self._lock_inst
-
-    @property
-    def _lock(self) -> asyncio.Lock:
-        return self._get_lock()
-
     async def __aenter__(self):
-        lock = self._get_lock()
-        await lock.acquire()
-        is_authenticated = bool(settings.SEMANTIC_SCHOLAR_API_KEY and settings.SEMANTIC_SCHOLAR_API_KEY.strip())
-        min_interval = 1.0 if is_authenticated else 1.25
-        now = time.time()
-        elapsed = now - self._last_call_end
-        if elapsed < min_interval:
-            await asyncio.sleep(min_interval - elapsed)
+        while not self._lock.acquire(blocking=False):
+            await asyncio.sleep(0.05)
+        try:
+            is_authenticated = bool(settings.SEMANTIC_SCHOLAR_API_KEY and settings.SEMANTIC_SCHOLAR_API_KEY.strip())
+            min_interval = 1.0 if is_authenticated else 1.25
+            delay = self._last_call_end + min_interval - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+        except BaseException:
+            self._lock.release()
+            raise
         return self
 
     def penalize(self, wait_seconds: float):
         """Pushes the next call window into the future based on Retry-After."""
-        now = time.time()
+        now = time.monotonic()
         self._last_call_end = max(self._last_call_end, now + wait_seconds)
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        now = time.time()
-        if self._last_call_end <= now:
-            self._last_call_end = now
-        try:
-            self._get_lock().release()
-        except RuntimeError:
-            pass
+        self._last_call_end = max(self._last_call_end, time.monotonic())
+        self._lock.release()
 
 _s2_limiter = S2RateLimiter()
 _last_arxiv_call_time = 0.0
 _retrieval_state_lock = threading.Lock()
-_retrieval_errors: list[str] = []
-_s2_call_records: list[dict] = []
-_source_status: dict[str, str] = {
-    "arXiv": "PENDING",
-    "Semantic Scholar": "PENDING",
-    "OpenAlex": "PENDING",
-}
-_s2_429_count: int = 0
+
+
+def _empty_provider_telemetry() -> dict[str, dict[str, int]]:
+    return {
+        "arXiv": {"requests": 0, "cache_hits": 0, "cache_misses": 0, "errors": 0, "rate_limited": 0},
+        "Semantic Scholar": {"requests": 0, "cache_hits": 0, "cache_misses": 0, "errors": 0, "rate_limited": 0},
+        "OpenAlex": {"requests": 0, "cache_hits": 0, "cache_misses": 0, "errors": 0, "rate_limited": 0},
+    }
+
+
+@dataclass
+class _RetrievalState:
+    errors: list[str] = field(default_factory=list)
+    s2_calls: list[dict] = field(default_factory=list)
+    status: dict[str, str] = field(default_factory=lambda: dict.fromkeys(_empty_provider_telemetry(), "PENDING"))
+    s2_rate_limited: int = 0
+    telemetry: dict[str, dict[str, int]] = field(default_factory=_empty_provider_telemetry)
+
+
+_retrieval_state: ContextVar[_RetrievalState] = ContextVar("retrieval_state", default=_RetrievalState())
+
+
+@contextmanager
+def retrieval_session():
+    """Share diagnostics across the tasks spawned by a single investigation."""
+    token = _retrieval_state.set(_RetrievalState())
+    try:
+        yield
+    finally:
+        _retrieval_state.reset(token)
+
+
+def _record_provider_event(
+    provider: str, metric: Literal["requests", "cache_hits", "cache_misses", "errors"], amount: int = 1,
+) -> None:
+    with _retrieval_state_lock:
+        bucket = _retrieval_state.get().telemetry.setdefault(
+            provider,
+            {"requests": 0, "cache_hits": 0, "cache_misses": 0, "errors": 0, "rate_limited": 0},
+        )
+        bucket[metric] = bucket.get(metric, 0) + amount
 
 
 def _record_retrieval_error(err: str) -> None:
@@ -322,26 +343,43 @@ def _record_retrieval_error(err: str) -> None:
     clean = re.sub(r"\s+", " ", clean).strip()
     if clean:
         with _retrieval_state_lock:
-            if clean not in _retrieval_errors:
-                _retrieval_errors.append(clean)
+            errors = _retrieval_state.get().errors
+            if clean not in errors:
+                errors.append(clean)
 
 
 def _record_s2_rate_limited() -> None:
-    global _s2_429_count
-    _s2_429_count += 1
-    _source_status["Semantic Scholar"] = "RATE_LIMITED"
+    with _retrieval_state_lock:
+        state = _retrieval_state.get()
+        state.s2_rate_limited += 1
+        state.status["Semantic Scholar"] = "RATE_LIMITED"
+        state.telemetry["Semantic Scholar"]["rate_limited"] += 1
 
 
 def get_s2_rate_limited_count() -> int:
-    return _s2_429_count
+    return _retrieval_state.get().s2_rate_limited
 
 
 def set_source_status(source: str, status: str) -> None:
-    _source_status[source] = status
+    with _retrieval_state_lock:
+        _retrieval_state.get().status[source] = status
 
 
 def get_source_status() -> dict[str, str]:
-    return dict(_source_status)
+    with _retrieval_state_lock:
+        return dict(_retrieval_state.get().status)
+
+
+def get_provider_telemetry() -> dict[str, dict[str, Any]]:
+    """Return structured reliability telemetry per scholarly provider."""
+    with _retrieval_state_lock:
+        state = _retrieval_state.get()
+        out: dict[str, dict[str, Any]] = {}
+        for prov in ("Semantic Scholar", "arXiv", "OpenAlex"):
+            stats = dict(state.telemetry.get(prov, {}))
+            stats["status"] = state.status.get(prov, "PENDING")
+            out[prov] = stats
+        return out
 
 
 def summarize_source_status() -> str:
@@ -364,23 +402,21 @@ def summarize_source_status() -> str:
 
 
 def reset_retrieval_session() -> None:
-    global _retrieval_errors, _s2_call_records, _source_status, _s2_429_count
     with _retrieval_state_lock:
-        _retrieval_errors = []
-        _s2_call_records = []
-        _source_status = {
-            "arXiv": "PENDING",
-            "Semantic Scholar": "PENDING",
-            "OpenAlex": "PENDING",
-        }
-        _s2_429_count = 0
+        state = _retrieval_state.get()
+        empty = _RetrievalState()
+        state.errors = empty.errors
+        state.s2_calls = empty.s2_calls
+        state.status = empty.status
+        state.s2_rate_limited = empty.s2_rate_limited
+        state.telemetry = empty.telemetry
 
 
 def get_and_clear_retrieval_errors() -> list[str]:
-    global _retrieval_errors
     with _retrieval_state_lock:
-        errors = list(_retrieval_errors)
-        _retrieval_errors = []
+        state = _retrieval_state.get()
+        errors = state.errors
+        state.errors = []
     return errors
 
 
@@ -393,21 +429,23 @@ def _record_s2_call(query: str, status_code: int, papers_count: int = 0, error: 
         duration_ms,
         f" - {error}" if error else "",
     )
-    _s2_call_records.append({
-        "query": query,
-        "status_code": status_code,
-        "papers_count": papers_count,
-        "error": error,
-        "duration_ms": duration_ms,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    })
+    with _retrieval_state_lock:
+        _retrieval_state.get().s2_calls.append({
+            "query": query,
+            "status_code": status_code,
+            "papers_count": papers_count,
+            "error": error,
+            "duration_ms": duration_ms,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
 
 
 def get_and_clear_s2_call_records() -> list[dict]:
-    global _s2_call_records
-    records = list(_s2_call_records)
-    _s2_call_records = []
-    return records
+    with _retrieval_state_lock:
+        state = _retrieval_state.get()
+        records = state.s2_calls
+        state.s2_calls = []
+        return records
 
 
 def _format_arxiv_query_expr(phrase: str) -> str:
@@ -542,11 +580,16 @@ def _parse_arxiv_xml(xml_text: str) -> list[Paper]:
 
 
 async def _fetch_arxiv_query(search_expr: str, max_results: int) -> list[Paper]:
-    """Fetch from arXiv using search expression with cache and throttle."""
+    """Fetch from arXiv using search expression with cache, throttle, and telemetry."""
     cached = _get_cached_response("arxiv", search_expr)
     if cached is not None:
+        _record_provider_event("arXiv", "cache_hits")
         return [Paper(**item) for item in cached]
 
+    _record_provider_event("arXiv", "cache_misses")
+    if offline_evaluation.get():
+        return []
+    _record_provider_event("arXiv", "requests")
     await _throttle_arxiv()
 
     params = {
@@ -557,8 +600,9 @@ async def _fetch_arxiv_query(search_expr: str, max_results: int) -> list[Paper]:
         "sortOrder": "descending",
     }
 
+    headers = {"User-Agent": "ResearchLens/2.0 (mailto:researchlens.tool@gmail.com; academic research tool)"}
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=True) as client:
             resp = await client.get(ARXIV_API, params=params)
             if resp.status_code == 200:
                 papers = _parse_arxiv_xml(resp.text)
@@ -566,9 +610,11 @@ async def _fetch_arxiv_query(search_expr: str, max_results: int) -> list[Paper]:
                 _set_cached_response("arxiv", search_expr, [p.model_dump() for p in papers])
                 return papers
             else:
+                _record_provider_event("arXiv", "errors")
                 logger.warning("[arXiv] HTTP %d for query '%s'", resp.status_code, search_expr[:50])
                 _record_retrieval_error("arXiv service response error")
     except Exception as exc:
+        _record_provider_event("arXiv", "errors")
         logger.warning("[arXiv] arXiv error querying '%s': %s", search_expr[:50], exc)
         _record_retrieval_error("arXiv service connection error")
 
@@ -602,6 +648,7 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
                     }
                     if getattr(settings, "DEFAULT_FIELDS_OF_STUDY", ""):
                         params["fieldsOfStudy"] = settings.DEFAULT_FIELDS_OF_STUDY.strip()
+                    _record_provider_event("Semantic Scholar", "requests")
                     resp = await client.get(S2_SEARCH_API, params=params, headers=headers)
                     dur_ms = int((time.time() - t0) * 1000)
 
@@ -620,6 +667,7 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
                         continue
 
                     if resp.status_code >= 500:
+                        _record_provider_event("Semantic Scholar", "errors")
                         logger.warning("[S2] Semantic Scholar HTTP %d server error for query '%s' (attempt %d/%d)", resp.status_code, query[:40], attempt, max_attempts)
                         _record_retrieval_error("Semantic Scholar server error")
                         _record_s2_call(query, resp.status_code, 0, error="Semantic Scholar server error", duration_ms=dur_ms)
@@ -627,6 +675,7 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
                         continue
 
                     if resp.status_code != 200:
+                        _record_provider_event("Semantic Scholar", "errors")
                         logger.warning("[S2] Semantic Scholar HTTP %d for query '%s': %s", resp.status_code, query[:40], resp.text[:100])
                         _record_retrieval_error("Semantic Scholar service error")
                         _record_s2_call(query, resp.status_code, 0, error="Semantic Scholar service error", duration_ms=dur_ms)
@@ -678,6 +727,7 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
                     return papers
 
             except Exception as exc:
+                _record_provider_event("Semantic Scholar", "errors")
                 dur_ms = int((time.time() - t0) * 1000)
                 logger.warning("[S2] Semantic Scholar network error for query '%s': %s", query[:40], exc)
                 _record_retrieval_error("Semantic Scholar network error")
@@ -690,11 +740,15 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
 
 
 async def _fetch_semantic_scholar_query(query: str, limit: int) -> list[Paper]:
-    """Cached wrapper for Semantic Scholar queries."""
+    """Cached wrapper for Semantic Scholar queries with telemetry."""
     cached = _get_cached_response("semantic_scholar", query)
     if cached is not None:
+        _record_provider_event("Semantic Scholar", "cache_hits")
         return [Paper(**item) for item in cached]
 
+    _record_provider_event("Semantic Scholar", "cache_misses")
+    if offline_evaluation.get():
+        return []
     headers = {"User-Agent": "ResearchLens/2.0 (academic research tool)"}
     if settings.SEMANTIC_SCHOLAR_API_KEY and settings.SEMANTIC_SCHOLAR_API_KEY.strip():
         headers["x-api-key"] = settings.SEMANTIC_SCHOLAR_API_KEY.strip()
@@ -706,6 +760,7 @@ async def _fetch_semantic_scholar_query(query: str, limit: int) -> list[Paper]:
             _set_cached_response("semantic_scholar", query, [p.model_dump() for p in papers])
             return papers
     except Exception as exc:
+        _record_provider_event("Semantic Scholar", "errors")
         logger.warning("[S2] Semantic Scholar error querying '%s': %s", query[:50], exc)
         _record_retrieval_error("Semantic Scholar query error")
 
@@ -748,7 +803,7 @@ async def enrich_papers_with_s2(papers: list[Paper]) -> list[Paper]:
     Merges citationCount, venue, year, and authors into the existing record.
     Logs how many records were enriched.
     """
-    if not papers:
+    if not papers or offline_evaluation.get():
         return papers
 
     id_to_papers: dict[str, list[Paper]] = {}
@@ -1038,15 +1093,20 @@ def _parse_openalex_work(w: dict) -> Optional[Paper]:
 
 
 async def _fetch_openalex_query(query: str, limit: int = 50) -> list[Paper]:
-    """Fetch top papers from OpenAlex sorted by cited_by_count descending."""
+    """Fetch top papers from OpenAlex sorted by cited_by_count descending with telemetry."""
     clean_q = re.sub(r"[?*]", "", query).strip()
     if not clean_q:
         return []
 
     cached = _get_cached_response("openalex", clean_q)
     if cached is not None:
+        _record_provider_event("OpenAlex", "cache_hits")
         return [Paper(**item) for item in cached]
 
+    _record_provider_event("OpenAlex", "cache_misses")
+    if offline_evaluation.get():
+        return []
+    _record_provider_event("OpenAlex", "requests")
     filter_val = getattr(settings, "OPENALEX_FIELD_FILTER", "")
     params = {
         "search": clean_q,
@@ -1071,7 +1131,7 @@ async def _fetch_openalex_query(query: str, limit: int = 50) -> list[Paper]:
     diag_url = f"{OPENALEX_API}?{'&'.join(safe_params)}"
 
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(OPENALEX_API, params=params, headers=headers)
             logger.info("[OpenAlex] Request URL: '%s' -> HTTP %d", diag_url, resp.status_code)
             if resp.status_code == 200:
@@ -1088,9 +1148,11 @@ async def _fetch_openalex_query(query: str, limit: int = 50) -> list[Paper]:
                     _set_cached_response("openalex", clean_q, [p.model_dump() for p in papers])
                 return papers
             else:
+                _record_provider_event("OpenAlex", "errors")
                 logger.warning("[OpenAlex] HTTP %d for query '%s'", resp.status_code, clean_q[:50])
                 _record_retrieval_error("OpenAlex service error")
     except Exception as exc:
+        _record_provider_event("OpenAlex", "errors")
         logger.warning("[OpenAlex] error querying '%s': %s", clean_q[:50], exc)
         _record_retrieval_error("OpenAlex connection error")
 
@@ -1101,6 +1163,8 @@ async def enrich_papers_with_openalex(papers: list[Paper]) -> list[Paper]:
     """
     Enriches candidate papers that lack citationCount by querying OpenAlex by arXiv ID or DOI.
     """
+    if offline_evaluation.get():
+        return papers
     uncited = [p for p in papers if getattr(p, "citationCount", 0) <= 0][:25]
     if not uncited:
         return papers
@@ -1247,17 +1311,17 @@ async def retrieve_candidate_papers(
     async def _run_arxiv_branch() -> None:
         if (ResearchSource.ARXIV in sources or "arXiv" in source_values) and getattr(settings, "ARXIV_ENABLED", True):
             query_exprs: list[str] = []
-            for title in valid_guesses[:1]:
+            for title in valid_guesses[:2]:
                 clean_title = re.sub(r'["\']', '', title).strip()
                 if clean_title:
                     query_exprs.append(f'ti:"{clean_title}"')
-            for q in plan.get("queries", [])[:2]:
+            for q in plan.get("queries", [])[:6]:
                 phrase = re.sub(r'["\']', '', q).strip()
                 if phrase:
                     query_expr = _format_arxiv_query_expr(phrase)
                     if query_expr and query_expr not in query_exprs:
                         query_exprs.append(query_expr)
-            selected_exprs = query_exprs[:2]
+            selected_exprs = query_exprs[:6]
             if selected_exprs:
                 arxiv_tasks = [_fetch_arxiv_query(expr, fetch_limit) for expr in selected_exprs]
                 arxiv_results = await asyncio.gather(*arxiv_tasks, return_exceptions=True)
@@ -1274,14 +1338,14 @@ async def retrieve_candidate_papers(
             distinctive_term = extract_distinctive_term(question)
             if distinctive_term and distinctive_term not in openalex_queries:
                 openalex_queries.append(distinctive_term)
-            for g in valid_guesses[:1]:
+            for g in valid_guesses[:2]:
                 if g not in openalex_queries:
                     openalex_queries.append(g)
-            for q in plan.get("queries", [])[:2]:
+            for q in plan.get("queries", [])[:6]:
                 if q not in openalex_queries:
                     openalex_queries.append(q)
 
-            openalex_tasks = [_fetch_openalex_query(oq, limit=35) for oq in openalex_queries[:2]]
+            openalex_tasks = [_fetch_openalex_query(oq, limit=35) for oq in openalex_queries[:6]]
             if openalex_tasks:
                 openalex_results = await asyncio.gather(*openalex_tasks, return_exceptions=True)
                 for r in openalex_results:
@@ -1301,12 +1365,12 @@ async def retrieve_candidate_papers(
             for kt in (extract_key_terms(question) if question else [])[:1]:
                 if kt not in s2_queries_list:
                     s2_queries_list.append(kt)
-            for q in plan.get("queries", [])[:2]:
+            for q in plan.get("queries", [])[:4]:
                 if q not in s2_queries_list:
                     s2_queries_list.append(q)
 
             is_authenticated = bool(settings.SEMANTIC_SCHOLAR_API_KEY and settings.SEMANTIC_SCHOLAR_API_KEY.strip())
-            max_s2_search_calls = 2 if is_authenticated else 1
+            max_s2_search_calls = 4 if is_authenticated else 2
             s2_queries_to_run = s2_queries_list[:max_s2_search_calls]
             for s2_q in s2_queries_to_run:
                 if not is_authenticated and get_s2_rate_limited_count() > 0:
@@ -1316,6 +1380,7 @@ async def retrieve_candidate_papers(
                     if s2_res:
                         s2_candidates.extend(s2_res)
                 except Exception as exc:
+                    _record_provider_event("Semantic Scholar", "errors")
                     logger.warning("[S2] Semantic Scholar call failed for '%s': %s", s2_q[:40], exc)
                     _record_retrieval_error("Semantic Scholar call failed")
 

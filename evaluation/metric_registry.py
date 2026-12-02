@@ -301,6 +301,7 @@ def latency_percentiles(latencies_ms: Sequence[float]) -> Dict[str, float]:
         "mean": round(float(np.mean(arr)), 2),
         "p50": round(float(np.percentile(arr, 50)), 2),
         "p90": round(float(np.percentile(arr, 90)), 2),
+        "p95": round(float(np.percentile(arr, 95)), 2),
         "p99": round(float(np.percentile(arr, 99)), 2),
         "min": round(float(np.min(arr)), 2),
         "max": round(float(np.max(arr)), 2)

@@ -35,10 +35,7 @@ http_bearer_scheme = HTTPBearer(auto_error=False)
 # ─── Client IP Resolution ─────────────────────────────────────────────────────
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP, respecting X-Forwarded-For if behind a reverse proxy."""
-    x_forwarded_for = request.headers.get("x-forwarded-for")
-    if x_forwarded_for:
-        return x_forwarded_for.split(",")[0].strip()
+    """Use the client address resolved by the ASGI server and its proxy configuration."""
     if request.client and request.client.host:
         return request.client.host
     return "127.0.0.1"
@@ -131,7 +128,7 @@ async def verify_api_key(
     if not provided and bearer_creds:
         provided = bearer_creds.credentials
 
-    if not provided or not secrets.compare_digest(provided.strip(), configured_key.strip()):
+    if not provided or not secrets.compare_digest(provided.strip().encode(), configured_key.strip().encode()):
         logger.warning(
             "[Security] Unauthorized request to '%s' from IP '%s' (invalid or missing API Key)",
             request.url.path, get_client_ip(request),
@@ -195,7 +192,7 @@ ACADEMIC_SCHOLARLY_KEYWORDS = {
     "reinforcement learning", "lora", "fine-tuning", "rag", "retrieval", "retrieval-augmented",
     "embeddings", "embedding", "vector", "bert", "resnet", "encoder", "decoder", "nlp",
     "computer vision", "optimization", "adam", "sgd", "loss function", "stochastic",
-    "hyperparameter", "llm", "llms", "language model", "tokenization", "tokens",
+    "hyperparameter", "llm", "llms", "language model", "language models", "tokenization", "tokens",
     "prompt", "prompting", "react", "chain-of-thought", "cot", "augmented", "imagenet",
     # Natural, Physical & Formal Sciences
     "crispr", "cas9", "genome", "genomics", "gene", "genes", "dna", "rna", "protein", "proteins",
@@ -265,6 +262,10 @@ def check_academic_scope(query: str) -> tuple[bool, Optional[str]]:
     # 4. Extract word tokens (3+ letters) and check intersection with academic concepts
     tokens = set(re.findall(r"\b[a-z]{3,}\b", q_lower))
     academic_hits = len(tokens.intersection(ACADEMIC_SCHOLARLY_KEYWORDS))
+    academic_hits += sum(
+        1 for keyword in ACADEMIC_SCHOLARLY_KEYWORDS
+        if " " in keyword and re.search(rf"\b{re.escape(keyword)}\b", q_lower)
+    )
 
     # 5. Check for structural academic inquiry patterns
     has_scholarly_structure = bool(

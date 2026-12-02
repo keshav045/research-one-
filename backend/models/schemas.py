@@ -76,7 +76,106 @@ class PipelineStep(BaseModel):
     iconName: Optional[str] = None
 
 
-# ─── Data Contracts (Implementation Plan) ────────────────────────────────────
+# ─── Data Contracts (Implementation Plan v1 & v2) ─────────────────────────────
+
+
+class AcquisitionRecord(BaseModel):
+    """Per-paper PDF/abstract acquisition telemetry & provenance contract."""
+    paper_id: str
+    doi: str = ""
+    version: str = ""
+    provider: str = ""
+    attempted_urls: list[str] = Field(default_factory=list)
+    status: str = "failed"  # "full_text" | "abstract_only" | "failed"
+    error_code: Optional[str] = None
+    http_status: Optional[int] = None
+    bytes: int = 0
+    page_count: int = 0
+    text_chars: int = 0
+    document_hash: str = ""
+    evidence_source: str = "none"  # "full_text" | "abstract_only" | "none"
+    elapsed_ms: int = 0
+    cached: bool = False
+    extraction_warnings: list[str] = Field(default_factory=list)
+
+
+class DiagnosticCounters(BaseModel):
+    """Reconciled pipeline funnel counters using deduplicated canonical paper IDs."""
+    discovered: int = 0
+    unique: int = 0
+    relevant: int = 0
+    attempted: int = 0
+    pdf_downloaded: int = 0
+    parse_successful: int = 0
+    full_text_indexed: int = 0
+    abstract_only_indexed: int = 0
+    failed: int = 0
+    evidence_bearing: int = 0
+    final_cited: int = 0
+    by_objective: dict[str, dict[str, int]] = Field(default_factory=dict)
+    provider_errors: dict[str, list[str]] = Field(default_factory=dict)
+    provider_status: dict[str, str] = Field(default_factory=dict)
+    reconciled: bool = True
+
+
+class ObjectiveSpec(BaseModel):
+    """Structured planning objective for query decomposition & coverage gating."""
+    objective_id: str
+    label: str
+    query: str
+    sub_question: str
+    comparison_dimensions: list[str] = Field(
+        default_factory=lambda: [
+            "mechanism",
+            "evidence_of_performance",
+            "external_tools",
+            "failure_modes",
+            "experimental_conditions",
+        ]
+    )
+    overlap_note: str = ""
+    required_evidence_count: int = 1
+
+
+class ObjectiveCoverage(BaseModel):
+    """Per-objective retrieval, extraction, and verification coverage summary."""
+    objective_id: str
+    label: str
+    papers_count: int = 0
+    full_text_papers_count: int = 0
+    abstract_only_papers_count: int = 0
+    passages_count: int = 0
+    verified_claims_count: int = 0
+    full_text_verified_count: int = 0
+    abstract_verified_count: int = 0
+    status: str = "MISSING"  # "COVERED" | "ABSTRACT_ONLY" | "MISSING"
+    anchor_paper_id: Optional[str] = None
+    gap_reason: Optional[str] = None
+
+
+class EvidenceRecord(BaseModel):
+    """Structured atomic claim + provenance + numerical/NLI verification record."""
+    claim_id: str
+    objective_id: str = "obj-1"
+    claim_text: str
+    paper_id: str
+    passage_id: str
+    source_type: str = "full_text"  # "full_text" | "abstract_only"
+    page: Optional[int] = None
+    offsets: Optional[tuple[int, int]] = None
+    exact_quote: str = ""
+    document_hash: str = ""
+    metric_name: Optional[str] = None
+    value: Optional[str] = None
+    unit: Optional[str] = None
+    dataset: Optional[str] = None
+    model: Optional[str] = None
+    baseline: Optional[str] = None
+    direction: Optional[str] = None
+    nli_label: str = "neutral"
+    entailment_score: float = 0.0
+    numerical_check: str = "not_applicable"  # "passed" | "failed" | "not_applicable"
+    verdict: str = "unsupported"  # "verified" | "partially_supported" | "unsupported" | "contradicted"
 
 
 class Passage(BaseModel):
@@ -87,6 +186,10 @@ class Passage(BaseModel):
     text: str
     embedding_idx: Optional[int] = None
     source_kind: str = "pdf"  # "pdf" or "abstract"
+    char_start: int = 0
+    char_end: int = 0
+    document_hash: Optional[str] = None
+    extraction_warnings: list[str] = Field(default_factory=list)
 
 
 class Evidence(BaseModel):
@@ -101,6 +204,7 @@ class Claim(BaseModel):
     id: str
     text: str
     sub_question: str = ""
+    objective_id: str = "obj-1"
     evidence: list[Evidence] = Field(default_factory=list)
     status: CitationStatus = CitationStatus.UNSUPPORTED
 
@@ -135,6 +239,10 @@ class PaperPassage(BaseModel):
     paper_id: Optional[str] = None
     embedding_idx: Optional[int] = None
     source_kind: str = "pdf"
+    char_start: int = 0
+    char_end: int = 0
+    document_hash: Optional[str] = None
+    extraction_warnings: list[str] = Field(default_factory=list)
 
 
 class Paper(BaseModel):
@@ -157,6 +265,12 @@ class Paper(BaseModel):
     is_abstract_only: bool = False
     is_background: bool = False  # True for backfill papers below the relevance threshold
     internal_id: Optional[str] = None
+    canonical_id: Optional[str] = None
+    version: Optional[str] = None
+    provider_urls: list[str] = Field(default_factory=list)
+    document_hash: Optional[str] = None
+    evidence_source: str = "none"
+    objective_ids: list[str] = Field(default_factory=list)
     source_id: Optional[str] = None
     arxiv_id: Optional[str] = None
     semantic_scholar_id: Optional[str] = None
@@ -207,9 +321,14 @@ class Citation(BaseModel):
     atomicClaims: Optional[list[AtomicClaimVerification]] = None
     entailmentScore: Optional[float] = None
     extractionConfidence: Optional[float] = None
+    evidence_id: Optional[str] = None
+    objective_id: Optional[str] = None
+    source_type: str = "full_text"
+    document_hash: Optional[str] = None
+    offsets: Optional[tuple[int, int]] = None
 
 
-# ─── Report ───────────────────────────────────────────────────────────────────
+# ─── Report & Post-Generation Audit ───────────────────────────────────────────
 
 
 class ComparisonRow(BaseModel):
@@ -229,6 +348,84 @@ class ComparisonRow(BaseModel):
     citationCount: Optional[str] = None
 
 
+class MethodComparisonRow(BaseModel):
+    """Evidence-backed method comparison row with benchmark context."""
+    objective_id: str = ""
+    method: str
+    mechanism: str = "Not established"
+    benchmark: str = "Not established"
+    dataset: str = "Not established"
+    model: str = "Not established"
+    baseline: str = "Not established"
+    reported_result: str = "Not established"
+    external_tools: str = "Not established"
+    failure_modes: str = "Not established"
+    experimental_conditions: str = "Not established"
+    limitations: str = "Not established"
+    citation_id: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
+    source_type: str = "Not established"
+    attribution: str = "Author-reported"
+
+
+class EvidenceAppendixEntry(BaseModel):
+    """Traceable claim-to-source provenance entry for the Evidence Appendix."""
+    claim_id: str = ""
+    claim: str
+    citation: str
+    paper_id: str = ""
+    paper_title: str = ""
+    page_or_source: str = "Abstract (Full-text unverified)"
+    quote: str
+    verdict: str
+    entailment_score: Optional[float] = None
+    numerical_check: str = "not_applicable"
+
+
+class AuditResult(BaseModel):
+    """Post-generation final claim audit result computed over the final report."""
+    passed: bool = True
+    audited_claims_count: int = 0
+    supported_claims_count: int = 0
+    unsupported_claims_count: int = 0
+    contradicted_claims_count: int = 0
+    rejected_claims_count: int = 0
+    direct_quotes_count: int = 0
+    nonfactual_framing_count: int = 0
+    missing_citation_ids: list[str] = Field(default_factory=list)
+    stale_citation_ids: list[str] = Field(default_factory=list)
+    numerical_mismatches: list[str] = Field(default_factory=list)
+    text_hygiene_issues: list[str] = Field(default_factory=list)
+    integrity_ratio: Optional[float] = None
+    integrity_display: str = "N/A (0/0 audited claims)"
+    full_text_claim_share: Optional[float] = None
+    abstract_claim_share: Optional[float] = None
+    issues: list[str] = Field(default_factory=list)
+    repaired_actions: list[str] = Field(default_factory=list)
+
+
+class RunManifest(BaseModel):
+    """Operational telemetry & reproducibility manifest for a pipeline run."""
+    run_id: str
+    started_at: str
+    completed_at: Optional[str] = None
+    llm_provider: str = "none"
+    llm_model: str = "none"
+    nli_model: str = ""
+    embedding_model: str = ""
+    rerank_model: str = ""
+    storage_ephemeral: bool = False
+    cache_hits: int = 0
+    cache_misses: int = 0
+    request_counts: dict[str, int] = Field(default_factory=dict)
+    stage_durations_ms: dict[str, int] = Field(default_factory=dict)
+    retry_count: int = 0
+    repair_count: int = 0
+    budget_seconds: float = 240.0
+    budget_exceeded: bool = False
+    total_elapsed_ms: int = 0
+
+
 class ReportParagraph(BaseModel):
     text: str
     citations: list[Citation] = Field(default_factory=list)
@@ -240,13 +437,17 @@ class ReportSection(BaseModel):
 
 
 class ResearchReport(BaseModel):
+    original_question: str = ""
     executiveSummary: str
     methodology: str
     findings: list[ReportSection]
     comparisonTable: list[ComparisonRow] = Field(default_factory=list)
+    method_comparison: list[MethodComparisonRow] = Field(default_factory=list)
     technique_comparison: list[dict[str, Any]] = Field(default_factory=list)
     research_coverage: str = ""
     insufficient_evidence: list[str] = Field(default_factory=list)
+    missing_objectives: list[str] = Field(default_factory=list)
+    evidence_limitations: list[str] = Field(default_factory=list)
     contradicted_findings: list[str] = Field(default_factory=list)
     source_distribution: dict[str, int] = Field(default_factory=dict)
     retrieval_warnings: list[str] = Field(default_factory=list)
@@ -256,6 +457,17 @@ class ResearchReport(BaseModel):
     limitations: list[str] = Field(default_factory=list)
     conclusion: str
     references: list[Paper] = Field(default_factory=list)
+    cited_references: list[Paper] = Field(default_factory=list)
+    sources_consulted: list[Paper] = Field(default_factory=list)
+    evidence_appendix: list[EvidenceAppendixEntry] = Field(default_factory=list)
+    integrity_definition: str = ""
+    integrity_display: str = "N/A"
+    integrity_numerator: int = 0
+    integrity_denominator: int = 0
+    full_text_claim_share: Optional[float] = None
+    abstract_claim_share: Optional[float] = None
+    audit_frozen: bool = False
+    anchor_by_objective: dict[str, str] = Field(default_factory=dict)
 
 
 # ─── Research Investigation ───────────────────────────────────────────────────
@@ -288,12 +500,22 @@ class ResearchInvestigation(BaseModel):
     contradicted_claims: int = 0
     insufficient_claims: int = 0
     citation_integrity: float = 0.0
+    citation_integrity_display: str = "N/A"
+    integrity_definition: str = ""
+    integrity_denominator: int = 0
+    full_text_claim_share: Optional[float] = None
+    abstract_claim_share: Optional[float] = None
     evidence_coverage: float = 0.0
     research_depth: float = 0.0
     research_confidence: str = "MEDIUM"
     source_status: dict[str, str] = Field(default_factory=dict)
     concept_coverage: dict[str, str] = Field(default_factory=dict)
     retrieval_warnings: list[str] = Field(default_factory=list)
+    acquisition_records: list[AcquisitionRecord] = Field(default_factory=list)
+    diagnostic_counters: Optional[DiagnosticCounters] = None
+    coverage_by_objective: dict[str, ObjectiveCoverage] = Field(default_factory=dict)
+    audit_results: Optional[AuditResult] = None
+    manifest: Optional[RunManifest] = None
 
     uncitedSentences: int = 0
     passages_total: int = 0

@@ -36,7 +36,7 @@ except ImportError:
     AutoModelForSequenceClassification = None  # type: ignore[assignment]
 
 from ..models.schemas import AtomicClaimVerification, CitationStatus, EntailmentVerdict
-from ..config import settings
+from ..config import offline_evaluation, settings
 from .text_utils import split_into_sentences
 
 logger = logging.getLogger(__name__)
@@ -54,8 +54,8 @@ def get_nli_components():
     if _model is None or _tokenizer is None:
         model_name = settings.NLI_MODEL or "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
         logger.info("[NLI] Loading model and tokenizer: %s", model_name)
-        _tokenizer = AutoTokenizer.from_pretrained(model_name)
-        _model = AutoModelForSequenceClassification.from_pretrained(model_name)
+        _tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=offline_evaluation.get())
+        _model = AutoModelForSequenceClassification.from_pretrained(model_name, local_files_only=offline_evaluation.get())
         
         target_device = settings.NLI_DEVICE if hasattr(settings, "NLI_DEVICE") else "cuda"
         if target_device == "cuda" and torch.cuda.is_available():
@@ -72,17 +72,215 @@ def get_nli_components():
 
 # ─── NLI Model Inference ──────────────────────────────────────────────────────
 
+# ─── NLI Label Resolution, Thresholds & Deterministic Numerical Verifier ─────
+
+_KNOWN_DATASETS_RE = re.compile(
+    r"\b(GSM8K|HotpotQA|TriviaQA|FEVER|SVAMP|StrategyQA|SQuAD|MMLU|MATH|HumanEval|MBPP|"
+    r"ImageNet|COCO|GLUE|SuperGLUE|WMT\d*|AlpacaEval|MT-Bench|TruthfulQA|ASDiv)\b",
+    re.IGNORECASE,
+)
+_NUMERIC_UNIT_RE = re.compile(
+    r"(?<!\w)(\d+(?:\.\d+)?)\s*(%|percent|pct|ms|s|sec|seconds|x|times|gb|mb|kb|tb|b|m|k|tokens|layers|epochs|shots)?(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_INCREASE_WORDS = {"increase", "increases", "increased", "higher", "outperform", "outperforms", "outperformed", "improve", "improves", "improved", "gain", "gains", "faster", "beats", "beat", "exceeds", "exceeded"}
+_DECREASE_WORDS = {"decrease", "decreases", "decreased", "lower", "worse", "underperform", "underperforms", "degrade", "degrades", "slower", "drops", "dropped", "reduce", "reduces", "reduced"}
+
+
+def resolve_nli_label_map(id2label_raw: dict[Any, Any]) -> dict[str, int]:
+    """Validate and map model.config.id2label dynamically to entailment/contradiction/neutral."""
+    mapping: dict[str, int] = {}
+    for raw_idx, raw_label in (id2label_raw or {}).items():
+        idx = int(raw_idx)
+        name = str(raw_label).strip().lower()
+        if "entail" in name:
+            mapping["entailment"] = idx
+        elif "contradict" in name:
+            mapping["contradiction"] = idx
+        elif "neutral" in name:
+            mapping["neutral"] = idx
+    if "entailment" not in mapping or "contradiction" not in mapping:
+        raise ValueError(
+            f"Unsupported NLI model id2label mapping {id2label_raw!r}; expected entailment and contradiction labels."
+        )
+    if "neutral" not in mapping and len(id2label_raw or {}) == 3:
+        used = {mapping["entailment"], mapping["contradiction"]}
+        for raw_idx in id2label_raw:
+            if int(raw_idx) not in used:
+                mapping["neutral"] = int(raw_idx)
+                break
+    return mapping
+
+
+def _get_calibrated_thresholds() -> tuple[float, float, float]:
+    fn = getattr(settings, "get_nli_thresholds", None)
+    if callable(fn):
+        try:
+            vals = fn()
+            if isinstance(vals, dict):
+                return (
+                    float(vals.get("entailment", 0.80)),
+                    float(vals.get("contradiction", 0.70)),
+                    float(vals.get("partial", 0.50)),
+                )
+            if isinstance(vals, (tuple, list)) and len(vals) == 3:
+                return float(vals[0]), float(vals[1]), float(vals[2])
+        except Exception:
+            pass
+    return 0.80, 0.70, 0.50
+
+
+def _normalize_unit(u: Optional[str]) -> str:
+    if not u:
+        return ""
+    ul = u.lower().strip()
+    if ul in {"%", "percent", "pct"}:
+        return "%"
+    if ul in {"s", "sec", "seconds"}:
+        return "s"
+    if ul in {"x", "times"}:
+        return "x"
+    return ul
+
+
+def check_numerical_assertion(claim_text: str, premise_text: str) -> tuple[str, list[str]]:
+    """
+    Deterministically check numbers, units, datasets/benchmarks, and comparative polarity
+    of `claim_text` against `premise_text`.
+    Returns (status, reasons) where status is 'passed' | 'failed' | 'not_applicable'.
+    """
+    claim_nums = [
+        (m.group(1), _normalize_unit(m.group(2)))
+        for m in _NUMERIC_UNIT_RE.finditer(claim_text or "")
+    ]
+    # Filter out bare 4-digit publication years like (2023) when checking metric numbers unless paired with unit
+    metric_claim_nums = [
+        (val, unit)
+        for val, unit in claim_nums
+        if unit or not (len(val) == 4 and val.isdigit() and 1900 <= int(val) <= 2100)
+    ]
+    premise_nums = [
+        (m.group(1), _normalize_unit(m.group(2)))
+        for m in _NUMERIC_UNIT_RE.finditer(premise_text or "")
+    ]
+
+    claim_datasets = {d.lower() for d in _KNOWN_DATASETS_RE.findall(claim_text or "")}
+    premise_datasets = {d.lower() for d in _KNOWN_DATASETS_RE.findall(premise_text or "")}
+
+    c_toks = set(re.findall(r"[a-z]+", (claim_text or "").lower()))
+    p_toks = set(re.findall(r"[a-z]+", (premise_text or "").lower()))
+    has_polarity = bool((c_toks & (_INCREASE_WORDS | _DECREASE_WORDS)) and (p_toks & (_INCREASE_WORDS | _DECREASE_WORDS)))
+
+    if not metric_claim_nums and not claim_datasets and not has_polarity:
+        return "not_applicable", []
+
+    reasons: list[str] = []
+
+    # 1. Numeric + unit verification
+    premise_units = {u for _, u in premise_nums if u}
+    for c_val, c_unit in metric_claim_nums:
+        try:
+            c_f = float(c_val)
+        except ValueError:
+            continue
+        matched = False
+        unit_conflict = False
+        for p_val, p_unit in premise_nums:
+            try:
+                p_f = float(p_val)
+            except ValueError:
+                continue
+            if abs(c_f - p_f) <= 1e-4 or (c_unit == "%" and p_unit == "" and abs((c_f / 100.0) - p_f) <= 1e-4):
+                if c_unit and p_unit and c_unit != p_unit:
+                    unit_conflict = True
+                else:
+                    matched = True
+                    break
+        if not matched:
+            if unit_conflict:
+                reasons.append(f"unit conflict for value {c_val}{c_unit}")
+            elif c_unit and c_unit in premise_units:
+                reasons.append(f"numeric conflict: {c_val}{c_unit} differs from premise {c_unit} value")
+            else:
+                reasons.append(f"numeric attribute {c_val}{c_unit} not stated in source passage")
+
+    # 2. Dataset / benchmark verification
+    for ds in sorted(claim_datasets):
+        if ds not in premise_datasets:
+            if premise_datasets:
+                reasons.append(f"benchmark conflict: '{ds}' differs from premise dataset(s) {sorted(premise_datasets)}")
+            else:
+                reasons.append(f"benchmark/dataset '{ds}' not grounded in source passage")
+
+    # 3. Directional polarity conflict
+    c_inc = bool(c_toks & _INCREASE_WORDS)
+    c_dec = bool(c_toks & _DECREASE_WORDS)
+    p_inc = bool(p_toks & _INCREASE_WORDS)
+    p_dec = bool(p_toks & _DECREASE_WORDS)
+    if (c_inc and not c_dec and p_dec and not p_inc) or (c_dec and not c_inc and p_inc and not p_dec):
+        reasons.append("directional comparison polarity conflicts with source passage")
+
+    if reasons:
+        return "failed", reasons
+    return "passed", []
+
+
+def check_author_attribution(claim_text: str, premise_text: str) -> Optional[str]:
+    """Flag explicit '<Author> et al.' mismatch when premise attributes work to a different author."""
+    claim_auths = {m.lower() for m in re.findall(r"\b([A-Z][a-zA-Z\-]+)\s+et\s+al\.?", claim_text or "")}
+    prem_auths = {m.lower() for m in re.findall(r"\b([A-Z][a-zA-Z\-]+)\s+et\s+al\.?", premise_text or "")}
+    if claim_auths and prem_auths and not (claim_auths & prem_auths):
+        return f"author attribution conflict: claim cites {sorted(claim_auths)} vs premise {sorted(prem_auths)}"
+    return None
+
+
+def extract_structured_evidence_fields(text: str) -> dict[str, Optional[str]]:
+    """Extract quantitative metric/value/unit/dataset heuristics cleanly from a sentence."""
+    m_num = re.search(
+        r"(\d+(?:\.\d+)?)\s*(%|percent|ms|s|x|GB|MB|points)?",
+        text or "",
+        re.IGNORECASE,
+    )
+    ds_match = _KNOWN_DATASETS_RE.search(text or "")
+    metric_match = re.search(
+        r"\b(accuracy|exact\s+match|EM|F1|BLEU|ROUGE|latency|throughput|perplexity|loss|speedup|success\s+rate|pass@\d+)\b",
+        text or "",
+        re.IGNORECASE,
+    )
+    dir_match = re.search(
+        r"\b(outperform\w*|improv\w*|increas\w*|reduc\w*|lower\w*|higher|faster|slower)\b",
+        text or "",
+        re.IGNORECASE,
+    )
+    val_str = None
+    unit_str = None
+    if m_num:
+        cand_v = m_num.group(1)
+        cand_u = m_num.group(2)
+        if cand_u or not (len(cand_v) == 4 and cand_v.isdigit() and 1900 <= int(cand_v) <= 2100):
+            val_str = cand_v
+            unit_str = _normalize_unit(cand_u) if cand_u else None
+    return {
+        "metric_name": metric_match.group(1) if metric_match else None,
+        "value": val_str,
+        "unit": unit_str,
+        "dataset": ds_match.group(1) if ds_match else None,
+        "direction": dir_match.group(1).lower() if dir_match else None,
+    }
+
+
 def _evaluate_batch_pairs(pairs: List[Tuple[str, str]]) -> List[Tuple[EntailmentVerdict, float, str]]:
     """
     Run NLI inference on a list of (premise, hypothesis) pairs in batches.
-    Returns (verdict, confidence, reasoning) for each pair.
+    Returns (verdict, confidence, reasoning) using model-validated id2label and calibrated thresholds.
     """
     if not pairs:
         return []
 
     tokenizer, model, device = get_nli_components()
-    id2label = {int(k): v.lower() for k, v in model.config.id2label.items()}
-    
+    label_map = resolve_nli_label_map(getattr(model.config, "id2label", {}))
+    entail_thresh, contra_thresh, partial_thresh = _get_calibrated_thresholds()
+
     batch_size = 16
     results = []
 
@@ -106,35 +304,25 @@ def _evaluate_batch_pairs(pairs: List[Tuple[str, str]]) -> List[Tuple[Entailment
 
         for j in range(len(batch)):
             row_probs = probs[j]
-            label_scores: dict[str, float] = {}
-            for idx, label_name in id2label.items():
-                if "entail" in label_name:
-                    label_scores["entailment"] = float(row_probs[idx])
-                elif "contradict" in label_name:
-                    label_scores["contradiction"] = float(row_probs[idx])
-                else:
-                    label_scores["neutral"] = float(row_probs[idx])
+            entail_prob = float(row_probs[label_map["entailment"]])
+            contra_prob = float(row_probs[label_map["contradiction"]])
+            neutral_prob = float(row_probs[label_map["neutral"]]) if "neutral" in label_map else max(0.0, 1.0 - entail_prob - contra_prob)
 
-            entail_prob = label_scores.get("entailment", 0.0)
-            contra_prob = label_scores.get("contradiction", 0.0)
-            neutral_prob = label_scores.get("neutral", 0.0)
-
-            # Strict Phase 5.6 thresholds
-            if entail_prob >= 0.80:
-                verdict = EntailmentVerdict.ENTAILS
-                confidence = entail_prob
-                reasoning = (
-                    f"Fully entailed: The source passage directly supports this claim "
-                    f"with high confidence (entailment {entail_prob:.1%})."
-                )
-            elif contra_prob >= 0.70:
+            if contra_prob >= contra_thresh:
                 verdict = EntailmentVerdict.CONTRADICTS
                 confidence = contra_prob
                 reasoning = (
                     f"Contradiction detected: The source passage conflicts with this claim "
                     f"(contradiction {contra_prob:.1%})."
                 )
-            elif entail_prob >= 0.50:
+            elif entail_prob >= entail_thresh:
+                verdict = EntailmentVerdict.ENTAILS
+                confidence = entail_prob
+                reasoning = (
+                    f"Fully entailed: The source passage directly supports this claim "
+                    f"with high confidence (entailment {entail_prob:.1%})."
+                )
+            elif entail_prob >= partial_thresh:
                 verdict = EntailmentVerdict.NEUTRAL
                 confidence = entail_prob
                 reasoning = (
@@ -154,6 +342,47 @@ def _evaluate_batch_pairs(pairs: List[Tuple[str, str]]) -> List[Tuple[Entailment
     import gc
     gc.collect()
     return results
+
+
+def verify_claim_against_premise(claim_text: str, premise_text: str) -> dict[str, Any]:
+    """Verify a single claim against a premise using NLI + deterministic numerical/author checks."""
+    num_status, num_reasons = check_numerical_assertion(claim_text, premise_text)
+    auth_err = check_author_attribution(claim_text, premise_text)
+    if auth_err:
+        num_status = "failed"
+        num_reasons = list(num_reasons) + [auth_err]
+    entail_thresh, _, partial_thresh = _get_calibrated_thresholds()
+    model_used = True
+    try:
+        verdict, conf, reasoning = _evaluate_batch_pairs([(premise_text, claim_text)])[0]
+    except Exception as exc:
+        model_used = False
+        logger.debug("[NLI] Model unavailable in verify_claim_against_premise (%s)", exc)
+        verdict, conf, reasoning = _heuristic_entailment(premise_text, claim_text, premise_text)
+
+    nli_label = verdict.value.lower() if hasattr(verdict, "value") else str(verdict).lower()
+    if num_status == "failed":
+        has_conflict = any("conflict" in r for r in num_reasons)
+        final_verdict = "contradicted" if (nli_label == "contradicts" or has_conflict) else "unsupported"
+        reasoning = f"{reasoning} Audit failed: {'; '.join(num_reasons)}."
+    elif verdict == EntailmentVerdict.CONTRADICTS:
+        final_verdict = "contradicted"
+    elif verdict == EntailmentVerdict.ENTAILS and conf >= entail_thresh:
+        final_verdict = "verified"
+    elif conf >= partial_thresh and verdict != EntailmentVerdict.CONTRADICTS:
+        final_verdict = "partially_supported"
+    else:
+        final_verdict = "unsupported"
+
+    return {
+        "nli_label": nli_label,
+        "entailment_score": conf,
+        "numerical_check": num_status,
+        "numerical_reasons": num_reasons,
+        "verdict": final_verdict,
+        "reasoning": reasoning,
+        "model_used": model_used,
+    }
 
 
 def _heuristic_entailment(
@@ -290,19 +519,19 @@ def verify_answer_sentences(
     citations: list[Any],
     anchor_paper: Optional[Any] = None,
     first_sentence: Optional[str] = None,
-) -> tuple[str, float, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[str, Optional[float], list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Step 6B Answer-level NLI:
     - First sentence (title, authors, year) is marked type=metadata, not run through NLI,
       and not counted in the integrity denominator.
-    - Evaluates substantive claim sentences against cited passage premises.
-    - Integrity = verified claim sentences / claim sentences.
+    - Evaluates substantive claim sentences against cited passage premises + numerical check.
+    - Integrity = verified claim sentences / eligible claim sentences (None/N/A if 0 eligible).
     - Returns (verified_answer_text, integrity_ratio, verified_details, removed_details).
     """
     if not answer_text or not answer_text.strip():
         if first_sentence:
-            return first_sentence, 0.0, [{"sentence": first_sentence, "type": "metadata", "status": "retained"}], []
-        return "", 0.0, [], []
+            return first_sentence, None, [{"sentence": first_sentence, "type": "metadata", "status": "retained"}], []
+        return "", None, [], []
 
     badge_cites: dict[int, list[Any]] = {}
     for c in citations:
@@ -312,8 +541,8 @@ def verify_answer_sentences(
     raw_sentences = split_into_sentences(answer_text)
     if not raw_sentences:
         if first_sentence:
-            return first_sentence, 0.0, [{"sentence": first_sentence, "type": "metadata", "status": "retained"}], []
-        return "", 0.0, [], []
+            return first_sentence, None, [{"sentence": first_sentence, "type": "metadata", "status": "retained"}], []
+        return "", None, [], []
 
     # Step 2a: Identify the first sentence (title, authors, year)
     metadata_sentence = None
@@ -357,7 +586,9 @@ def verify_answer_sentences(
         else:
             claim_sentences.append(s)
 
-    threshold = getattr(settings, "NLI_ENTAIL_THRESHOLD", 0.80)
+    cal_entail, _, _ = _get_calibrated_thresholds()
+    explicit_thresh = getattr(settings, "NLI_ENTAIL_THRESHOLD", None)
+    threshold = float(explicit_thresh) if (explicit_thresh is not None and explicit_thresh != 0.80) else cal_entail
     pairs_to_eval: list[tuple[str, str, str, list[int]]] = []
 
     for sent in claim_sentences:
@@ -426,6 +657,14 @@ def verify_answer_sentences(
         neural_pairs: list[tuple[str, str]] = []
 
         for idx_item, (premise, hypothesis, _, _) in enumerate(valid_items):
+            num_status, num_reasons = check_numerical_assertion(hypothesis, premise)
+            if num_status == "failed":
+                batch_results[idx_item] = (
+                    EntailmentVerdict.CONTRADICTS,
+                    0.0,
+                    f"Numerical/benchmark check failed: {'; '.join(num_reasons)}",
+                )
+                continue
             lex_v, lex_c, lex_r = _answer_sentence_fallback_entailment(premise, hypothesis)
             if lex_v == EntailmentVerdict.ENTAILS and lex_c >= 0.85:
                 # Direct provenance & numeric match with verified passage — skip heavy neural forward pass
@@ -446,10 +685,15 @@ def verify_answer_sentences(
                 batch_results[idx_item] = res_item
 
         for (premise, hypothesis, original_sent, badges), (verdict, confidence, reasoning) in zip(valid_items, batch_results):
-            # Check if hypothesis is a direct/near-verbatim match to an already-verified citation claim for its badge
+            num_status, num_reasons = check_numerical_assertion(hypothesis, premise)
             lex_verdict, lex_conf, lex_reason = _answer_sentence_fallback_entailment(premise, hypothesis)
-            is_entailed = (verdict == EntailmentVerdict.ENTAILS and confidence >= threshold) or (
-                verdict != EntailmentVerdict.CONTRADICTS and lex_verdict == EntailmentVerdict.ENTAILS and lex_conf >= 0.85
+            is_entailed = (num_status != "failed") and (
+                (verdict == EntailmentVerdict.ENTAILS and confidence >= threshold)
+                or (
+                    verdict != EntailmentVerdict.CONTRADICTS
+                    and lex_verdict == EntailmentVerdict.ENTAILS
+                    and lex_conf >= 0.85
+                )
             )
             eff_conf = max(confidence, lex_conf) if is_entailed else confidence
             eff_reason = reasoning if (verdict == EntailmentVerdict.ENTAILS and confidence >= threshold) else lex_reason
@@ -459,6 +703,7 @@ def verify_answer_sentences(
                     "sentence": original_sent,
                     "type": "claim",
                     "entailment_score": eff_conf,
+                    "numerical_check": num_status,
                     "verdict": "VERIFIED",
                     "badges": badges,
                     "reasoning": eff_reason,
@@ -467,8 +712,13 @@ def verify_answer_sentences(
                 removed_details.append({
                     "sentence": original_sent,
                     "type": "claim",
-                    "reason": f"Entailment score {confidence:.3f} below threshold {threshold:.2f} ({verdict.value if hasattr(verdict, 'value') else verdict})",
+                    "reason": (
+                        f"Numerical/benchmark check failed: {'; '.join(num_reasons)}"
+                        if num_status == "failed"
+                        else f"Entailment score {confidence:.3f} below threshold {threshold:.2f} ({verdict.value if hasattr(verdict, 'value') else verdict})"
+                    ),
                     "entailment_score": confidence,
+                    "numerical_check": num_status,
                     "verdict": verdict.value if hasattr(verdict, "value") else str(verdict),
                     "reasoning": reasoning,
                 })
@@ -477,14 +727,13 @@ def verify_answer_sentences(
                     original_sent[:80], verdict, confidence
                 )
 
-    # Integrity = verified claim sentences / claim sentences
+    # Integrity = verified claim sentences / eligible claim sentences (None/N/A if 0 eligible)
     total_claim_sentences = len(claim_sentences)
+    integrity: Optional[float]
     if total_claim_sentences > 0:
         integrity = len(verified_claim_sentences) / total_claim_sentences
-    elif qualification_sentences or metadata_sentence:
-        integrity = 1.0 if any(getattr(c, "status", None) == CitationStatus.VERIFIED for c in citations) else 0.0
     else:
-        integrity = 0.0
+        integrity = None
 
     all_retained_sentences = []
     if metadata_sentence:
@@ -494,7 +743,7 @@ def verify_answer_sentences(
 
     verified_answer_text = " ".join(all_retained_sentences)
 
-    return verified_answer_text, round(integrity, 3), verified_details, removed_details
+    return verified_answer_text, (round(integrity, 3) if integrity is not None else None), verified_details, removed_details
 
 
 def _answer_sentence_fallback_entailment(

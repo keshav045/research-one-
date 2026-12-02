@@ -6,6 +6,7 @@ Database: SQLite (default) | PostgreSQL (production)
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -18,18 +19,29 @@ from sqlalchemy import (
     Text,
     create_engine,
 )
-from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.engine import make_url
+from sqlalchemy.pool import StaticPool
 
 from ..config import settings
+from .schemas import Paper
+
+logger = logging.getLogger(__name__)
 
 
 # ─── Engine & Session Factory ─────────────────────────────────────────────────
 
-engine = create_engine(
-    settings.DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in settings.DATABASE_URL else {},
-    echo=False,
-)
+def _create_database_engine(url: str):
+    parsed = make_url(url)
+    options = {}
+    if parsed.get_backend_name() == "sqlite":
+        options["connect_args"] = {"check_same_thread": False}
+        if parsed.database in (None, "", ":memory:"):
+            options["poolclass"] = StaticPool
+    return create_engine(parsed, **options)
+
+
+engine = _create_database_engine(settings.DATABASE_URL)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -163,45 +175,56 @@ class PaperRecord(Base):
             pass
         return []
 
+    def to_paper(self) -> Paper:
+        return Paper(
+            id=self.id.split("::", 1)[-1],
+            title=self.title,
+            authors=self.get_authors(),
+            publicationYear=self.publication_year or 2024,
+            journalConference=self.journal_conference or "",
+            doi=self.doi or "",
+            source=self.source or "arXiv",
+            abstract=self.abstract or "",
+            pdfUrl=self.pdf_url,
+            claimsSupportedCount=self.claims_supported_count,
+            evidenceCount=self.evidence_count,
+        )
+
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 
 def create_tables() -> None:
     """Creates database tables with robust writable fallback for cloud hosting."""
-    global engine, SessionLocal
+    global engine
     try:
         Base.metadata.create_all(bind=engine)
     except Exception as exc:
         logger.warning(
-            "Primary database table creation failed with URL '%s': %s",
-            settings.DATABASE_URL,
-            exc,
+            "Primary %s database table creation failed (%s)",
+            engine.url.get_backend_name(),
+            type(exc).__name__,
         )
-        if "sqlite" in settings.DATABASE_URL:
+        if engine.url.get_backend_name() == "sqlite":
             import tempfile
             from pathlib import Path
             tmp_db = Path(tempfile.gettempdir()) / "researchlens_st.db"
             fallback_url = f"sqlite:///{tmp_db.resolve().as_posix()}"
             logger.info("Retrying table creation using writable fallback: %s", fallback_url)
+            fallback_engine = None
             try:
-                engine = create_engine(
-                    fallback_url,
-                    connect_args={"check_same_thread": False},
-                    echo=False,
-                )
-                SessionLocal.configure(bind=engine)
-                Base.metadata.create_all(bind=engine)
+                fallback_engine = _create_database_engine(fallback_url)
+                Base.metadata.create_all(bind=fallback_engine)
                 logger.info("Fallback database successfully initialized at %s", fallback_url)
             except Exception as inner_exc:
                 logger.warning("File fallback failed, switching to in-memory SQLite: %s", inner_exc)
-                engine = create_engine(
-                    "sqlite:///:memory:",
-                    connect_args={"check_same_thread": False},
-                    echo=False,
-                )
-                SessionLocal.configure(bind=engine)
-                Base.metadata.create_all(bind=engine)
+                if fallback_engine is not None:
+                    fallback_engine.dispose()
+                fallback_engine = _create_database_engine("sqlite:///:memory:")
+                Base.metadata.create_all(bind=fallback_engine)
+            engine.dispose()
+            engine = fallback_engine
+            SessionLocal.configure(bind=engine)
         else:
             raise
 
@@ -213,3 +236,10 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def delete_investigation(db: Session, job: ResearchJob) -> None:
+    """Delete a finished investigation and its extracted papers together."""
+    db.query(PaperRecord).filter_by(job_id=job.id).delete()
+    db.delete(job)
+    db.commit()

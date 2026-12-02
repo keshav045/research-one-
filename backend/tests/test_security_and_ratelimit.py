@@ -40,14 +40,13 @@ def _dummy_request(ip: str = "127.0.0.1", headers: dict = None) -> MagicMock:
 
 # ── 1. Client IP Resolution ───────────────────────────────────────────────────
 
-def test_get_client_ip_direct_and_forwarded():
+def test_get_client_ip_uses_asgi_client_address():
     # Direct client
     req1 = _dummy_request(ip="192.168.1.100")
     assert get_client_ip(req1) == "192.168.1.100"
 
-    # Forwarded header (reverse proxy / cloud load balancer)
-    req2 = _dummy_request(headers={"x-forwarded-for": "203.0.113.195, 70.41.3.18"})
-    assert get_client_ip(req2) == "203.0.113.195"
+    req2 = _dummy_request(ip="192.168.1.100", headers={"x-forwarded-for": "203.0.113.195, 70.41.3.18"})
+    assert get_client_ip(req2) == "192.168.1.100"
 
 
 # ── 2. Rate Limiting Tests ────────────────────────────────────────────────────

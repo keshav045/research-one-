@@ -290,28 +290,7 @@ class TestGenerateSearchQueriesLLMPath:
 
     def test_falls_back_on_invalid_json(self):
         """If the LLM returns garbage JSON the fallback keyword query is used."""
-        from backend.config import settings
-
-        old_key = getattr(settings, "GEMINI_API_KEY", "")
-        settings.GEMINI_API_KEY = "fake-key-for-test"
-
-        mock_model = MagicMock()
-        mock_model.generate_content.side_effect = ValueError("JSON parse error")
-
-        mock_genai = MagicMock()
-        mock_genai.GenerativeModel.return_value = mock_model
-        mock_genai.GenerationConfig.return_value = MagicMock()
-        mock_genai.configure.return_value = None
-
-        try:
-            with patch.dict("sys.modules", {"google.generativeai": mock_genai}):
-                result = _run_async(
-                    generate_search_queries(TRANSFORMER_QUESTION)
-                )
-        finally:
-            settings.GEMINI_API_KEY = old_key
-
-        # Must still return at least one usable query (keyword fallback)
+        result = self._run_with_mock_gemini("This is not JSON")
         assert isinstance(result, list) and len(result) >= 1
         assert all(q.strip() for q in result)
 

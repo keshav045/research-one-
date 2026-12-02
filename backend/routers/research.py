@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..models.database import ResearchJob, PaperRecord, get_db
+from ..models.database import ResearchJob, PaperRecord, delete_investigation, get_db
 from ..models.schemas import (
     Paper,
     ResearchInvestigation,
@@ -40,6 +41,7 @@ async def run_research_via_graph(
     the synthesized academic report, evidence citations, and retry history.
     """
     from ..services.research_graph import research_graph, MAX_RETRIES
+    from ..services.paper_retrieval import retrieval_session
 
     state_input = {
         "question": req.question,
@@ -49,7 +51,8 @@ async def run_research_via_graph(
         "retries": 0,
     }
 
-    result = await research_graph.ainvoke(state_input)
+    with retrieval_session():
+        result = await research_graph.ainvoke(state_input)
     if not result.get("allowed", False):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -57,17 +60,32 @@ async def run_research_via_graph(
         )
 
     rep = result.get("report")
+    diag = result.get("diagnostic_counters")
+    manifest = result.get("manifest")
+    audit_hist = result.get("audit_results") or []
+    latest_audit = audit_hist[-1] if audit_hist else None
+    cov_map = result.get("coverage_by_objective") or {}
     return {
         "status": result.get("status", "completed"),
+        "failure_reason": result.get("failure_reason"),
         "question": req.question,
         "limited_evidence": result.get("limited_evidence", False),
         "retries": result.get("retries", 0),
+        "repair_count": result.get("repair_count", 0),
         "retry_history": result.get("retry_history", []),
         "report": rep.model_dump() if rep else None,
         "citations": [c.model_dump() for c in (result.get("citations") or [])],
         "verified_count": len(result.get("verified") or []),
         "rejected_count": len(result.get("rejected") or []),
         "papers_count": len(result.get("ranked_papers") or []),
+        "diagnostic_counters": diag.model_dump() if hasattr(diag, "model_dump") else diag,
+        "acquisition_records": [r.model_dump() for r in (result.get("acquisition_records") or [])],
+        "coverage_by_objective": {
+            str(k): v.model_dump() if hasattr(v, "model_dump") else v
+            for k, v in cov_map.items()
+        },
+        "audit_results": latest_audit.model_dump() if hasattr(latest_audit, "model_dump") else latest_audit,
+        "manifest": manifest.model_dump() if hasattr(manifest, "model_dump") else manifest,
     }
 
 
@@ -164,7 +182,7 @@ async def list_research(
 # ─── Delete Research Job ───────────────────────────────────────────────────────
 
 
-@router.delete("/{job_id}")
+@router.delete("/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_research(
     job_id: str,
     db: Session = Depends(get_db),
@@ -172,8 +190,9 @@ async def delete_research(
     job = db.query(ResearchJob).filter(ResearchJob.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail=f"Research job '{job_id}' not found")
-    db.delete(job)
-    db.commit()
+    if job.status == "in_progress":
+        raise HTTPException(status_code=409, detail="Wait for the investigation to finish before deleting it.")
+    delete_investigation(db, job)
     return Response(status_code=204)
 
 
@@ -190,25 +209,7 @@ async def get_job_papers(
         raise HTTPException(status_code=404, detail=f"Research job '{job_id}' not found")
 
     records = db.query(PaperRecord).filter(PaperRecord.job_id == job_id).all()
-    papers: list[Paper] = []
-    for r in records:
-        authors = r.get_authors()
-        papers.append(
-            Paper(
-                id=r.id.split("::")[-1],
-                title=r.title,
-                authors=authors,
-                publicationYear=r.publication_year or 2024,
-                journalConference=r.journal_conference or "",
-                doi=r.doi or "",
-                source=r.source or "arXiv",
-                abstract=r.abstract or "",
-                pdfUrl=r.pdf_url,
-                claimsSupportedCount=r.claims_supported_count,
-                evidenceCount=r.evidence_count,
-            )
-        )
-    return papers
+    return [record.to_paper() for record in records]
 
 
 # ─── Evidence for a Job ───────────────────────────────────────────────────────
@@ -356,10 +357,13 @@ direct_router = APIRouter(
     tags=["research-direct"],
     dependencies=[Depends(verify_api_key), Depends(rate_limit_general)],
 )
-direct_router.add_api_route("", start_research, methods=["POST"], response_model=ResearchInvestigation, status_code=status.HTTP_202_ACCEPTED)
+direct_router.add_api_route(
+    "", start_research, methods=["POST"], response_model=ResearchInvestigation,
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(rate_limit_research)],
+)
 direct_router.add_api_route("/{job_id}", get_research, methods=["GET"], response_model=ResearchInvestigation)
 direct_router.add_api_route("", list_research, methods=["GET"], response_model=list[ResearchInvestigation])
-direct_router.add_api_route("/{job_id}", delete_research, methods=["DELETE"])
+direct_router.add_api_route("/{job_id}", delete_research, methods=["DELETE"], status_code=status.HTTP_204_NO_CONTENT)
 direct_router.add_api_route("/{job_id}/papers", get_job_papers, methods=["GET"], response_model=list[Paper])
 direct_router.add_api_route("/{job_id}/evidence", get_job_evidence, methods=["GET"])
 direct_router.add_api_route("/{job_id}/claims", get_job_claims, methods=["GET"])

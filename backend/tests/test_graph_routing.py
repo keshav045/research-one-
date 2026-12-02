@@ -183,6 +183,11 @@ async def test_graph_retry_loop_execution(monkeypatch):
             "status": "completed",
         }
 
+    async def mock_final_audit(state):
+        from backend.models.schemas import AuditResult
+
+        return {"audit_results": [AuditResult(passed=True, audited_claims_count=1, supported_claims_count=1, integrity_ratio=1.0)]}
+
     from backend.services import research_graph as rg
     monkeypatch.setattr(rg, "plan_query_node", mock_plan_query)
     monkeypatch.setattr(rg, "retrieve_node", mock_retrieve)
@@ -190,6 +195,7 @@ async def test_graph_retry_loop_execution(monkeypatch):
     monkeypatch.setattr(rg, "verify_claims_node", mock_verify_claims)
     monkeypatch.setattr(rg, "rewrite_query_node", mock_rewrite_query)
     monkeypatch.setattr(rg, "write_report_node", mock_write_report)
+    monkeypatch.setattr(rg, "final_audit_node", mock_final_audit)
 
     test_graph = rg.build_research_graph()
     result = await test_graph.ainvoke({"question": "How do Transformers improve over recurrent models?"})

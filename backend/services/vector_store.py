@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -50,6 +52,19 @@ def _score_passage_overlap(passage_text: str, question_tokens: set[str]) -> int:
     return len(p_tokens.intersection(question_tokens))
 
 
+def _tokenize_bm25(text: str) -> list[str]:
+    """Tokenize text for BM25 while preserving compound terms and sub-tokens."""
+    raw = re.findall(r"[a-z0-9][-a-z0-9]*", (text or "").lower())
+    tokens: list[str] = []
+    for tok in raw:
+        if len(tok) <= 1:
+            continue
+        tokens.append(tok)
+        if "-" in tok:
+            tokens.extend(sub for sub in tok.split("-") if len(sub) > 1)
+    return tokens
+
+
 @dataclass
 class PassageRecord:
     """Metadata stored alongside each FAISS vector."""
@@ -61,11 +76,17 @@ class PassageRecord:
 @dataclass
 class VectorStore:
     """
-    Per-job FAISS index wrapping paper passage embeddings.
-    Provides semantic search over all passages from retrieved papers.
+    Per-job hybrid retrieval index (FAISS dense + Okapi BM25 + RRF + CrossEncoder rerank).
+    Provides backward-compatible `search()`/`search_paper()` alongside `search_hybrid()` and
+    `search_per_objective()`.
     """
     records: list[PassageRecord] = field(default_factory=list)
     _index: Optional[object] = field(default=None, repr=False)
+    _embeddings: Optional[np.ndarray] = field(default=None, repr=False)
+    _bm25_tf: list[Counter] = field(default_factory=list, repr=False)
+    _bm25_dl: list[int] = field(default_factory=list, repr=False)
+    _bm25_idf: dict[str, float] = field(default_factory=dict, repr=False)
+    _bm25_avgdl: float = field(default=0.0, repr=False)
 
     def build(self, papers: list[Paper], question: Optional[str] = None) -> None:
         """
@@ -148,7 +169,29 @@ class VectorStore:
 
         if not texts:
             logger.warning("[FAISS] No passage texts to index")
+            self._bm25_tf = []
+            self._bm25_dl = []
+            self._bm25_idf = {}
+            self._bm25_avgdl = 0.0
             return
+
+        # Build lightweight pure-Python Okapi BM25 statistics
+        self._bm25_tf = []
+        self._bm25_dl = []
+        df_counts: Counter = Counter()
+        for t in texts:
+            toks = _tokenize_bm25(t)
+            tf = Counter(toks)
+            self._bm25_tf.append(tf)
+            self._bm25_dl.append(len(toks))
+            for term in tf.keys():
+                df_counts[term] += 1
+        n_docs = len(texts)
+        self._bm25_avgdl = (sum(self._bm25_dl) / n_docs) if n_docs else 0.0
+        self._bm25_idf = {
+            term: math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+            for term, df in df_counts.items()
+        }
 
         logger.info("[FAISS] Building index over %d passages", len(texts))
         t_emb_start = time.perf_counter()
@@ -264,3 +307,183 @@ class VectorStore:
             candidates = self.search(claim, top_k=top_k)
 
         return candidates[0] if candidates else None
+
+    def _ensure_bm25_index(self) -> None:
+        if len(self._bm25_tf) == len(self.records):
+            return
+        self._bm25_tf = []
+        self._bm25_dl = []
+        df_counts: Counter = Counter()
+        for rec in self.records:
+            toks = _tokenize_bm25(rec.passage.text)
+            tf = Counter(toks)
+            self._bm25_tf.append(tf)
+            self._bm25_dl.append(len(toks))
+            for term in tf.keys():
+                df_counts[term] += 1
+        n_docs = len(self.records)
+        self._bm25_avgdl = (sum(self._bm25_dl) / n_docs) if n_docs else 0.0
+        self._bm25_idf = {
+            term: math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+            for term, df in df_counts.items()
+        }
+
+    def bm25_search_indices(
+        self,
+        query: str,
+        top_k: int = 30,
+        paper_id: Optional[str] = None,
+        k1: float = 1.5,
+        b: float = 0.75,
+    ) -> list[tuple[int, float]]:
+        """Score indexed passages with Okapi BM25 and return top-k (record_idx, score)."""
+        if not self.records:
+            return []
+        self._ensure_bm25_index()
+        q_tokens = _tokenize_bm25(query)
+        if not q_tokens:
+            return []
+        avgdl = self._bm25_avgdl or 1.0
+        scored: list[tuple[int, float]] = []
+        for idx, rec in enumerate(self.records):
+            if paper_id and rec.paper_id != paper_id:
+                continue
+            tf_map = self._bm25_tf[idx]
+            dl = self._bm25_dl[idx]
+            score = 0.0
+            for tok in q_tokens:
+                tf = tf_map.get(tok, 0)
+                if tf <= 0:
+                    continue
+                idf = self._bm25_idf.get(tok, 0.0)
+                denom = tf + k1 * (1.0 - b + b * (dl / avgdl))
+                score += idf * ((tf * (k1 + 1.0)) / denom)
+            if score > 0.0:
+                scored.append((idx, score))
+        scored.sort(key=lambda item: item[1], reverse=True)
+        return scored[:top_k]
+
+    def _dense_search_indices(
+        self,
+        query: str,
+        top_k: int = 30,
+        paper_id: Optional[str] = None,
+    ) -> list[tuple[int, float]]:
+        """Dense retrieval returning (record_idx, cosine_score) pairs."""
+        if not self.records:
+            return []
+        if paper_id:
+            paper_indices = [i for i, r in enumerate(self.records) if r.paper_id == paper_id]
+            if not paper_indices:
+                return []
+            if getattr(self, "_embeddings", None) is not None:
+                q_vec = embed_query(query).squeeze()
+                sims = np.dot(self._embeddings[paper_indices], q_vec)
+                ranked_local = np.argsort(sims)[::-1][: min(top_k, len(paper_indices))]
+                return [(paper_indices[int(idx)], float(sims[int(idx)])) for idx in ranked_local]
+            return []
+
+        q_vec = embed_query(query)
+        if self._index is not None:
+            scores, indices = self._index.search(q_vec, min(top_k, len(self.records)))
+            return [
+                (int(idx), float(sc))
+                for sc, idx in zip(scores[0], indices[0])
+                if 0 <= int(idx) < len(self.records)
+            ]
+        if getattr(self, "_embeddings", None) is not None:
+            sims = np.dot(self._embeddings, q_vec.squeeze())
+            top_indices = np.argsort(sims)[::-1][: min(top_k, len(self.records))]
+            return [(int(idx), float(sims[int(idx)])) for idx in top_indices]
+        return []
+
+    def search_hybrid(
+        self,
+        query: str,
+        top_k: Optional[int] = None,
+        dense_top_k: Optional[int] = None,
+        bm25_top_k: Optional[int] = None,
+        rrf_k: Optional[int] = None,
+        rerank_top_k: Optional[int] = None,
+        paper_id: Optional[str] = None,
+    ) -> list[tuple[PassageRecord, float]]:
+        """
+        Hybrid passage retrieval:
+          1. Dense cosine top-K (default 30)
+          2. Okapi BM25 top-K (default 30)
+          3. Reciprocal Rank Fusion (default k=60)
+          4. CrossEncoder MS-MARCO reranking of top fused candidates (default 20)
+        """
+        if not self.records:
+            return []
+
+        final_k = top_k or int(getattr(settings, "PASSAGES_PER_OBJECTIVE", 8))
+        d_k = dense_top_k or int(getattr(settings, "HYBRID_DENSE_TOP_K", 30))
+        b_k = bm25_top_k or int(getattr(settings, "HYBRID_BM25_TOP_K", 30))
+        k_rrf = rrf_k or int(getattr(settings, "HYBRID_RRF_K", 60))
+        rr_k = rerank_top_k or int(getattr(settings, "HYBRID_RERANK_TOP_K", 20))
+
+        try:
+            dense_hits = self._dense_search_indices(query, top_k=d_k, paper_id=paper_id)
+        except Exception:
+            dense_hits = []
+        bm25_hits = self.bm25_search_indices(query, top_k=b_k, paper_id=paper_id)
+
+        rrf_scores: dict[int, float] = {}
+        for rank, (idx, _) in enumerate(dense_hits, start=1):
+            rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (k_rrf + rank)
+        for rank, (idx, _) in enumerate(bm25_hits, start=1):
+            rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (k_rrf + rank)
+
+        if not rrf_scores:
+            return self.search(query, top_k=final_k, paper_id=paper_id)
+
+        fused_indices = sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True)[:rr_k]
+
+        reranked: list[tuple[int, float]] = []
+        try:
+            from .ranker import get_reranker
+            reranker = get_reranker()
+        except Exception:
+            reranker = None
+
+        if reranker is not None and fused_indices:
+            try:
+                pairs = [[query, self.records[i].passage.text] for i in fused_indices]
+                ce_scores = reranker.predict(pairs, batch_size=16)
+                for idx, sc in zip(fused_indices, ce_scores):
+                    norm_sc = 1.0 / (1.0 + math.exp(-float(sc)))
+                    full_text_bonus = 0.03 if getattr(self.records[idx].passage, "source_kind", "pdf") == "pdf" else 0.0
+                    reranked.append((idx, norm_sc + full_text_bonus))
+                reranked.sort(key=lambda item: item[1], reverse=True)
+            except Exception:
+                reranked = [(idx, rrf_scores[idx]) for idx in fused_indices]
+        else:
+            reranked = [
+                (
+                    idx,
+                    rrf_scores[idx] + (0.002 if getattr(self.records[idx].passage, "source_kind", "pdf") == "pdf" else 0.0),
+                )
+                for idx in fused_indices
+            ]
+            reranked.sort(key=lambda item: item[1], reverse=True)
+
+        return [(self.records[idx], float(sc)) for idx, sc in reranked[:final_k]]
+
+    def search_per_objective(
+        self,
+        objectives: list[Any],
+        top_k_per_objective: Optional[int] = None,
+    ) -> dict[str, list[tuple[PassageRecord, float]]]:
+        """Run hybrid retrieval separately for each objective so every objective receives passages."""
+        per_obj_k = top_k_per_objective or int(getattr(settings, "PASSAGES_PER_OBJECTIVE", 8))
+        out: dict[str, list[tuple[PassageRecord, float]]] = {}
+        for obj in objectives:
+            obj_id = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", "obj-1")
+            obj_query = (
+                (obj.get("sub_question") or obj.get("query") or obj.get("label") or "")
+                if isinstance(obj, dict)
+                else (getattr(obj, "sub_question", "") or getattr(obj, "query", "") or getattr(obj, "label", ""))
+            )
+            out[obj_id] = self.search_hybrid(obj_query, top_k=per_obj_k)
+        return out

@@ -105,41 +105,58 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
             current_page = add_blank_page()
             y_cursor = margin
 
-    # Header Card on Page 1
-    banner_h = 80.0
+    # Header Card on Page 1 — wrap complete question without clipping (E12)
+    q_lines = _pdf_wrap(_pdf_safe(f"Research Question: {inv.question}"), content_w - 32.0, 9.0) or [_pdf_safe(inv.question)]
+    integrity_disp = (
+        inv.citation_integrity_display
+        if (getattr(inv, "integrity_denominator", 0) > 0 or (inv.citation_integrity == 0.0 and getattr(inv, "citation_integrity_display", "N/A") != "N/A"))
+        else (f"{inv.citation_integrity}%" if inv.citation_integrity > 0 else getattr(inv, "citation_integrity_display", "N/A"))
+    )
+    ft_share = getattr(inv, "full_text_claim_share", None)
+    ab_share = getattr(inv, "abstract_claim_share", None)
+    prov_suffix = f"   |   Full-Text Share: {ft_share:.0%} / Abstract: {ab_share:.0%}" if (ft_share is not None and ab_share is not None) else ""
+
+    created_str = inv.createdAt[:10] if inv.createdAt else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    meta_line = (
+        f"Date: {created_str}   |   Confidence: {inv.research_confidence}   |   "
+        f"Citation Integrity: {integrity_disp}   |   Papers Analyzed: {inv.papersAnalyzed}{prov_suffix}"
+    )
+    meta_lines = _pdf_wrap(_pdf_safe(meta_line), content_w - 32.0, 8.0) or [_pdf_safe(meta_line)]
+    banner_h = max(78.0, 36.0 + len(q_lines) * 12.0 + len(meta_lines) * 11.0 + 12.0)
+
     current_page.draw_rect(
         fitz.Rect(margin, y_cursor, margin + content_w, y_cursor + banner_h),
         color=None,
-        fill=(0.06, 0.10, 0.18),  # Deep navy / slate
+        fill=(0.06, 0.10, 0.18),
     )
     current_page.insert_text(
-        (margin + 16, y_cursor + 24),
+        (margin + 16, y_cursor + 22),
         "ResearchLens - Autonomous Academic Synthesis",
         fontsize=13,
         fontname="helv",
         color=(1.0, 1.0, 1.0),
     )
-    q_str = inv.question if len(inv.question) < 85 else inv.question[:82] + "..."
-    current_page.insert_text(
-        (margin + 16, y_cursor + 44),
-        _pdf_safe(f"Research Question: {q_str}"),
-        fontsize=9.0,
-        fontname="helv",
-        color=(0.85, 0.90, 0.98),
-    )
-    created_str = inv.createdAt[:10] if inv.createdAt else datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    meta_line = (
-        f"Date: {created_str}   |   Confidence: {inv.research_confidence}   |   "
-        f"Citation Integrity: {inv.citation_integrity}%   |   Papers Analyzed: {inv.papersAnalyzed}"
-    )
-    current_page.insert_text(
-        (margin + 16, y_cursor + 63),
-        meta_line,
-        fontsize=8.0,
-        fontname="helv",
-        color=(0.60, 0.72, 0.88),
-    )
-    y_cursor += banner_h + 20.0
+    text_y = y_cursor + 40.0
+    for q_line in q_lines:
+        current_page.insert_text(
+            (margin + 16, text_y),
+            q_line,
+            fontsize=9.0,
+            fontname="helv",
+            color=(0.85, 0.90, 0.98),
+        )
+        text_y += 12.0
+    text_y += 4.0
+    for m_line in meta_lines:
+        current_page.insert_text(
+            (margin + 16, text_y),
+            m_line,
+            fontsize=8.0,
+            fontname="helv",
+            color=(0.60, 0.72, 0.88),
+        )
+        text_y += 11.0
+    y_cursor += banner_h + 18.0
 
     if not inv.report:
         rect = fitz.Rect(margin, y_cursor, margin + content_w, content_bottom)
@@ -197,40 +214,61 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         render_heading("Executive Summary")
         render_paragraph(rep.executiveSummary)
 
-    # 2. Methodological Comparison Table
+    # 2. Literature Inventory Table (wrapped cells, zero truncation)
     if rep.comparisonTable:
-        render_heading("Methodological Comparison")
-        col_widths = [215.0, 40.0, 165.0, 75.3]
-        row_h = 18.0
+        render_heading("Literature Inventory & Bibliographic Comparison")
+        col_widths = [215.0, 42.0, 165.0, 73.3]
+        header_h = 18.0
         headers = ["Paper", "Year", "Venue", "Citations"]
-        check_space(row_h * (len(rep.comparisonTable) + 2))
+        check_space(header_h + 24.0)
         x = margin
         for idx, h_text in enumerate(headers):
             cell_w = col_widths[idx]
-            current_page.draw_rect(fitz.Rect(x, y_cursor, x + cell_w, y_cursor + row_h), color=(0.8, 0.85, 0.9), fill=(0.94, 0.96, 0.98))
+            current_page.draw_rect(fitz.Rect(x, y_cursor, x + cell_w, y_cursor + header_h), color=(0.8, 0.85, 0.9), fill=(0.94, 0.96, 0.98))
             current_page.insert_text((x + 4, y_cursor + 12), h_text, fontsize=7.5, fontname="helv", color=(0.15, 0.2, 0.3))
             x += cell_w
-        y_cursor += row_h
+        y_cursor += header_h
 
         for r_idx, row in enumerate(rep.comparisonTable):
-            check_space(row_h + 4)
-            x = margin
-            # Use the real metadata fields; legacy dataset/f1Score/mapScore hold year/venue/citations.
             vals = [
                 row.title or row.model,
                 row.year or "Not reported",
                 row.venue or "Not reported",
                 row.citationCount or "Not reported",
             ]
+            wrapped_cols = [
+                _pdf_wrap(_pdf_safe(val_text), col_widths[idx] - 8.0, 7.5) or [_pdf_safe(val_text)]
+                for idx, val_text in enumerate(vals)
+            ]
+            row_h = max(18.0, 6.0 + max(len(lines) for lines in wrapped_cols) * 10.0)
+            check_space(row_h + 4)
+            x = margin
             bg_col = (1.0, 1.0, 1.0) if r_idx % 2 == 0 else (0.98, 0.98, 0.99)
-            for idx, val_text in enumerate(vals):
+            for idx, lines in enumerate(wrapped_cols):
                 cell_w = col_widths[idx]
-                shown = _pdf_ellipsize(_pdf_safe(val_text), cell_w - 8, 7.5)
                 current_page.draw_rect(fitz.Rect(x, y_cursor, x + cell_w, y_cursor + row_h), color=(0.85, 0.88, 0.92), fill=bg_col)
-                current_page.insert_text((x + 4, y_cursor + 12), shown, fontsize=7.5, fontname="helv", color=(0.2, 0.25, 0.35))
+                line_y = y_cursor + 11.0
+                for ln in lines:
+                    current_page.insert_text((x + 4, line_y), ln, fontsize=7.5, fontname="helv", color=(0.2, 0.25, 0.35))
+                    line_y += 10.0
                 x += cell_w
             y_cursor += row_h
         y_cursor += 12.0
+
+    # 2b. Evidence-Backed Method Comparison (only when verified evidence rows exist)
+    if getattr(rep, "method_comparison", None):
+        render_heading("Evidence-Backed Method Comparison")
+        for mrow in rep.method_comparison:
+            render_heading(f"{mrow.method} [{mrow.source_type}]", level=2)
+            parts = [
+                f"Mechanism: {mrow.mechanism}.",
+                f"Reported Performance: {mrow.reported_result}.",
+                f"External Tools: {mrow.external_tools}.",
+                f"Failure Modes: {mrow.failure_modes}.",
+                f"Benchmark Scope: {mrow.benchmark} ({mrow.experimental_conditions}).",
+                f"Attribution: {mrow.attribution} {mrow.citation_id}".strip() + ".",
+            ]
+            render_paragraph(" ".join(parts))
 
     # 3. Detailed Research Findings
     if rep.findings:
@@ -238,7 +276,7 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         for sec in rep.findings:
             render_heading(sec.sectionTitle, level=2)
             for p in sec.paragraphs:
-                render_paragraph(p.text)  # citation markers are already inside p.text
+                render_paragraph(p.text)
 
     # 4. Limitations
     if rep.limitations:
@@ -251,15 +289,33 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         render_heading("Conclusion")
         render_paragraph(rep.conclusion)
 
-    # 6. References
-    if rep.references:
+    # 6. Cited References
+    cited_refs = getattr(rep, "cited_references", None) or rep.references
+    if cited_refs:
         render_heading("References")
-        for idx, ref in enumerate(rep.references, 1):
+        for idx, ref in enumerate(cited_refs, 1):
             authors_fmt = ", ".join(ref.authors[:3]) + (" et al" if len(ref.authors) > 3 else "")
             ref_line = f"[{idx}] {ref.title} ({ref.publicationYear}). {authors_fmt}. {ref.journalConference or ref.source}."
             if ref.doi:
                 ref_line += f" DOI: {ref.doi}"
             render_paragraph(ref_line)
+
+    # 7. Additional Sources Consulted (not directly cited)
+    consulted_refs = getattr(rep, "sources_consulted", None) or []
+    if consulted_refs:
+        render_heading("Sources Consulted (Background Literature)")
+        for ref in consulted_refs:
+            authors_fmt = ", ".join(ref.authors[:3]) + (" et al" if len(ref.authors) > 3 else "")
+            render_paragraph(f"- {ref.title} ({ref.publicationYear}). {authors_fmt}. {ref.journalConference or ref.source}.")
+
+    # 8. Evidence Appendix (Claim -> Page / Abstract Provenance Mapping)
+    if getattr(rep, "evidence_appendix", None):
+        render_heading("Evidence Appendix & Provenance Trace")
+        for entry in rep.evidence_appendix:
+            render_paragraph(
+                f"{entry.citation} [{entry.claim_id}] ({entry.paper_title} | {entry.page_or_source} | NLI={entry.verdict}, "
+                f"num={entry.numerical_check}): {entry.claim} | Exact Quote: \"{entry.quote}\""
+            )
 
     # Running Footer on all pages
     total_pages = len(doc)
@@ -283,8 +339,9 @@ def _build_pdf_report_fallback(inv: ResearchInvestigation, validate: bool = True
 
     lines_to_draw: list[tuple[float, str]] = [
         (13.0, "ResearchLens - Autonomous Academic Synthesis"),
-        (9.0, _pdf_safe(f"Research Question: {inv.question[:85]}")),
     ]
+    for q_line in (_pdf_wrap(_pdf_safe(f"Research Question: {inv.question}"), 495.0, 9.0) or [_pdf_safe(inv.question)]):
+        lines_to_draw.append((9.0, q_line))
     if inv.report:
         rep = inv.report
         if rep.executiveSummary:

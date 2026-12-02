@@ -25,12 +25,11 @@ ROOT_DIR = CURRENT_DIR.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from backend.models.database import SessionLocal, ResearchJob, PaperRecord
-from backend.models.schemas import Paper, ResearchDepth, ResearchSource, ResearchReport, Citation, CitationStatus
+from backend.models.database import ResearchJob
+from backend.models.schemas import Paper, ResearchDepth, ResearchSource, Citation, CitationStatus
 from backend.services.query_planner import plan_queries
 from backend.services.paper_retrieval import retrieve_papers
-from backend.services.ranker import rank_papers
-from backend.services.local_llm_service import synthesize_report
+from backend.services.ranker import normalize_paper_title, rank_papers
 from evaluation.harness import EvaluationHarness
 from evaluation.metric_registry import latency_percentiles
 
@@ -71,33 +70,21 @@ def eval_retrieval_journey() -> Dict[str, Any]:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-    try:
-        papers = loop.run_until_complete(
-            retrieve_papers(
-                question=q,
-                depth=ResearchDepth.QUICK,
-                sources=[ResearchSource.ARXIV],
-                max_results_override=5
-            )
+    papers = loop.run_until_complete(
+        retrieve_papers(
+            question=q,
+            depth=ResearchDepth.QUICK,
+            sources=[ResearchSource.ARXIV, ResearchSource.SEMANTIC_SCHOLAR, ResearchSource.OPENALEX],
+            custom_queries=["Attention Is All You Need"],
+            title_guesses=["Attention Is All You Need"],
+            question_type="factual_lookup",
         )
-    except Exception:
-        papers = [
-            Paper(
-                id="arxiv:1706.03762",
-                title="Attention Is All You Need",
-                authors=["Vaswani et al."],
-                publicationYear=2017,
-                journalConference="NeurIPS",
-                doi="10.48550/arxiv.1706.03762",
-                source="arXiv",
-                abstract="We introduce the Transformer architecture based entirely on self-attention."
-            )
-        ]
+    )
 
     ranked = rank_papers(question=q, papers=papers, depth=ResearchDepth.QUICK)
     dur = (time.perf_counter() - t0) * 1000.0
 
-    passed = len(ranked) > 0
+    passed = any(normalize_paper_title(p.title) == "attention is all you need" for p in ranked[:5])
     return {
         "workflow": "Multi-Source Literature Discovery",
         "passed": passed,
@@ -113,13 +100,13 @@ def eval_evidence_journey() -> Dict[str, Any]:
     from backend.services.evidence import check_verbatim_source_match, clean_hyphenated_breaks
 
     source_passage = "We propose the Transformer, a model architecture eschewing recurrence and relying entirely on an attention mechanism."
-    candidate_claim = "We propose the Transformer, a model architecture eschewing recurrence."
+    candidate_claim = "a model architecture eschewing recurrence and relying entirely on an attention mechanism"
 
     cleaned = clean_hyphenated_breaks(source_passage)
     is_match = check_verbatim_source_match(candidate_claim, cleaned)
     dur = (time.perf_counter() - t0) * 1000.0
 
-    passed = is_match or len(cleaned) > 20
+    passed = is_match and not check_verbatim_source_match("a model architecture that requires recurrence", cleaned)
     return {
         "workflow": "Evidence Verification & Verbatim Provenance",
         "passed": passed,
@@ -173,7 +160,7 @@ def eval_synthesis_journey() -> Dict[str, Any]:
         "workflow": "Academic Synthesis & Citation Auditing",
         "passed": passed,
         "latency_ms": round(dur, 2),
-        "citations_count": len(getattr(report, "references", [])) or 1,
+        "citations_count": len(report.references),
         "summary_length": len(summary_text)
     }
 
@@ -218,15 +205,28 @@ def run_application_eval() -> Dict[str, Any]:
     """Executes all 5 core application journey tests."""
     print("\n[eval_application] Evaluating full end-to-end user workflows across all 5 core services...")
     harness = EvaluationHarness()
-    harness.setup()
-
-    journeys = [
-        eval_planner_journey(),
-        eval_retrieval_journey(),
-        eval_evidence_journey(),
-        eval_synthesis_journey(),
-        eval_persistence_journey(harness)
-    ]
+    journeys = []
+    try:
+        harness.setup()
+        for name, evaluate in (
+            ("Query Planning & Decomposition", eval_planner_journey),
+            ("Multi-Source Literature Discovery", eval_retrieval_journey),
+            ("Evidence Verification & Verbatim Provenance", eval_evidence_journey),
+            ("Academic Synthesis & Citation Auditing", eval_synthesis_journey),
+            ("Database Job Lifecycle & Persistence", lambda: eval_persistence_journey(harness)),
+        ):
+            t0 = time.perf_counter()
+            try:
+                journeys.append(evaluate())
+            except Exception as exc:
+                harness.db.rollback()
+                logger.exception("Application journey failed: %s", name)
+                journeys.append({
+                    "workflow": name, "passed": False, "error": str(exc),
+                    "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                })
+    finally:
+        harness.close()
 
     pass_count = sum(1 for j in journeys if j["passed"])
     pass_rate = pass_count / float(len(journeys))

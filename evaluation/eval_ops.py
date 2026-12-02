@@ -37,12 +37,13 @@ def run_ops_eval() -> Dict[str, Any]:
     harness = EvaluationHarness()
     harness.setup()
 
-    db = harness.db
-
     # 1. Database Queries & Timing
     t0 = time.perf_counter()
-    job_count = db.query(ResearchJob).count()
-    paper_count = db.query(PaperRecord).count()
+    try:
+        job_count = harness.db.query(ResearchJob).count()
+        paper_count = harness.db.query(PaperRecord).count()
+    finally:
+        harness.close()
     db_latency_ms = (time.perf_counter() - t0) * 1000.0
 
     # 2. Vector Store Integrity
@@ -79,8 +80,8 @@ def run_ops_eval() -> Dict[str, Any]:
     search_results = vstore.search("transformer attention mechanism", top_k=1)
     vector_latency_ms = (time.perf_counter() - t0) * 1000.0
 
-    vector_valid = len(search_results) > 0 and (vstore._index is not None or hasattr(vstore, "_embeddings"))
-    vector_dim = vstore._embeddings.shape[1] if hasattr(vstore, "_embeddings") and vstore._embeddings is not None else 384
+    vector_dim = vstore._embeddings.shape[1] if vstore._embeddings is not None else None
+    vector_valid = bool(search_results) and vector_dim is not None
     vector_count = len(vstore.records)
 
     # 3. PDF Cache directory check

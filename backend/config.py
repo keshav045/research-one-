@@ -1,9 +1,12 @@
 """Backend configuration loaded from .env via pydantic-settings (with BaseModel fallback)."""
 
 import os
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
+
+offline_evaluation: ContextVar[bool] = ContextVar("offline_evaluation", default=False)
 
 try:
     from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -151,13 +154,33 @@ class Settings(BaseSettings):
     RERANK_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     NLI_DEVICE: str = "cuda"
     NLI_ENTAIL_THRESHOLD: float = 0.80
+    NLI_CALIBRATION_PROFILES: dict[str, dict[str, float]] = {
+        "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli": {
+            "entailment": 0.80,
+            "contradiction": 0.70,
+            "partial": 0.50,
+        },
+        "cross-encoder/nli-deberta-v3-small": {
+            "entailment": 0.78,
+            "contradiction": 0.68,
+            "partial": 0.48,
+        },
+    }
+
+    # Hybrid Retrieval & Per-Objective Quotas
+    PAPERS_PER_OBJECTIVE: int = 4
+    HYBRID_DENSE_TOP_K: int = 30
+    HYBRID_BM25_TOP_K: int = 30
+    HYBRID_RRF_K: int = 60
+    HYBRID_RERANK_TOP_K: int = 20
+    PASSAGES_PER_OBJECTIVE: int = 8
 
     # Embedding & Vector Indexing Optimizations
     TORCH_NUM_THREADS: int = 4
     EMBED_MAX_LENGTH: int = 128
     SKIP_NONBODY_SECTIONS: bool = True
-    MAX_PDF_PAGES: int = 12
-    MAX_PASSAGES_PER_PAPER: int = 10
+    MAX_PDF_PAGES: int = 100
+    MAX_PASSAGES_PER_PAPER: int = 25
     EMBED_CACHE_ENABLED: bool = True
     EMBED_QUANTIZE: bool = False
     EMBEDDING_BACKEND: str = "auto"  # "auto" | "openai" | "local"
@@ -180,14 +203,35 @@ class Settings(BaseSettings):
 
     DEPTH_COUNTS: dict[str, int] = {"Quick": 6, "Standard": 12, "Deep": 24}
 
-    # File system
+    # File system & PDF Acquisition
     PDF_CACHE_DIR: str = "./pdf_cache"
     MAX_PDF_WORKERS: int = 6
+    MAX_FULL_PDF_PAPERS: int = 12
     MAX_PDF_SIZE_BYTES: int = 80 * 1024 * 1024  # 80 MB PDF size cap
+    PDF_DOWNLOAD_TIMEOUT: float = 25.0
+    PDF_DOWNLOAD_MAX_RETRIES: int = 3
+    ARXIV_DOWNLOAD_DELAY: float = 0.5
+    ALLOW_PRIVATE_PDF_URLS: bool = False
+    ENABLE_PDF_OCR: bool = False
 
-    # Orchestration Engine
+    # Orchestration Engine & Guardrails
     USE_LANGGRAPH: bool = True
     LANGGRAPH_MAX_RETRIES: int = 2
+    MAX_REPAIRS: int = 2
+    RUN_BUDGET_SECONDS: float = 240.0
+    MAX_LLM_TOKENS_PER_RUN: int = 16000
+    MAX_CONCURRENT_REQUESTS: int = 6
+
+    def get_nli_thresholds(self, model_name: Optional[str] = None) -> dict[str, float]:
+        """Return calibrated NLI decision thresholds for the active or given NLI model."""
+        name = (model_name or self.NLI_MODEL or "").strip()
+        profile = dict(self.NLI_CALIBRATION_PROFILES.get(name, {}))
+        entail_default = profile.get("entailment", self.NLI_ENTAIL_THRESHOLD)
+        return {
+            "entailment": float(entail_default),
+            "contradiction": float(profile.get("contradiction", 0.70)),
+            "partial": float(profile.get("partial", 0.50)),
+        }
 
     # LangSmith Observability & Tracing
     LANGSMITH_TRACING: bool = True

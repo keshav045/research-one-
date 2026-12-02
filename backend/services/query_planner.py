@@ -10,9 +10,10 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Optional, TypedDict
+from typing import Any, Optional, TypedDict
 
 from ..config import settings
+from ..models.schemas import ObjectiveSpec
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +116,140 @@ def _clean_phrase_to_title(phrase: str) -> str:
     return " ".join(title_words)
 
 
+def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
+    """Split comparative/compound questions into clean items plus optional shared context suffix."""
+    q_clean = question.strip().rstrip("?").strip()
+    if not q_clean:
+        return [], ""
+
+    # Pull out trailing global scope clause (e.g., "across multi-step benchmarks")
+    context_suffix = ""
+    scope_match = re.search(
+        r"\s+(across\s+[^,;.!?]+|on\s+(?:multi-step|reasoning|standard|diverse)\s+[^,;.!?]+|for\s+large\s+language\s+models)$",
+        q_clean,
+        flags=re.IGNORECASE,
+    )
+    core = q_clean
+    if scope_match:
+        context_suffix = scope_match.group(1).strip()
+        core = q_clean[: scope_match.start()].strip()
+
+    # Strip leading comparative framing verbs cleanly
+    core = re.sub(
+        r"^(?:compare(?:\s+and\s+contrast)?|contrast|evaluate|analyze|"
+        r"what\s+(?:is|are)\s+the\s+(?:key\s+|main\s+)?differences?\s+between|"
+        r"how\s+do(?:es)?\s+|survey\s+(?:of\s+)?|review\s+(?:of\s+)?)\s+",
+        "",
+        core,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    raw_parts = re.split(
+        r"\s*,\s*(?:and\s+)?|\s+\b(?:versus|vs\.?|compared\s+to|compared\s+with|as\s+well\s+as|and|in\s+terms\s+of)\b\s*",
+        core,
+        flags=re.IGNORECASE,
+    )
+    clauses: list[str] = []
+    for part in raw_parts:
+        p = part.strip(" ,;.")
+        if not p:
+            continue
+        # Preserve single-token named methods like "ReAct" / "CoT" / "LoRA" (>= 3 chars) or multi-word phrases
+        if len(p.split()) >= 2 or len(p) >= 3:
+            if p not in clauses:
+                clauses.append(p)
+    return clauses, context_suffix
+
+
+def _format_clause_label(clause: str) -> str:
+    """Format a human-readable label preserving acronyms/mixed-case identifiers like ReAct or CoT."""
+    cleaned = _clean_phrase_to_title(clause)
+    if cleaned:
+        return cleaned
+    words = [w for w in re.findall(r"[A-Za-z0-9][-A-Za-z0-9]*", clause)]
+    out = []
+    for w in words[:4]:
+        if w.isupper() or (any(c.isupper() for c in w[1:]) and any(c.islower() for c in w)):
+            out.append(w)
+        else:
+            out.append(w.capitalize())
+    return " ".join(out) or clause.strip()
+
+
+def _detect_objective_overlap(label_a: str, label_b: str) -> str:
+    """Note methodological overlap cleanly when two objectives share paradigm/tooling traits."""
+    la, lb = label_a.lower(), label_b.lower()
+    if ("react" in la and "tool" in lb) or ("tool" in la and "react" in lb):
+        return (
+            "Overlaps with interleaved reasoning-acting vs external tool invocation; "
+            "contrast explicit Thought-Action-Observation loops against broader tool-augmented reasoning."
+        )
+    toks_a = {t for t in re.findall(r"[a-z0-9]+", la) if len(t) > 3 and t not in STOP_WORDS}
+    toks_b = {t for t in re.findall(r"[a-z0-9]+", lb) if len(t) > 3 and t not in STOP_WORDS}
+    shared = toks_a & toks_b
+    if shared:
+        return f"Shares conceptual terms ({', '.join(sorted(shared))}); distinguish mechanisms and assumptions."
+    return ""
+
+
+def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_type: str) -> list[dict[str, Any]]:
+    """Construct structured ObjectiveSpec dicts for every distinct question aspect."""
+    dims = [
+        "mechanism",
+        "evidence_of_performance",
+        "external_tools",
+        "failure_modes",
+        "experimental_conditions",
+    ]
+    ctx_tokens = [
+        w for w in re.findall(r"[A-Za-z0-9][-A-Za-z0-9]*", context_suffix)
+        if len(w) > 2 and w.lower() not in STOP_WORDS and w.lower() not in META_WORDS
+    ][:3]
+
+    targets = clauses if len(clauses) >= 2 else [question.strip()]
+    objectives: list[dict[str, Any]] = []
+    labels = [_format_clause_label(c) for c in targets[:5]]
+
+    for idx, (clause, label) in enumerate(zip(targets[:5], labels), start=1):
+        c_tokens = [
+            w for w in re.findall(r"[A-Za-z0-9][-A-Za-z0-9]*", clause)
+            if w.lower() not in STOP_WORDS and w.lower() not in META_WORDS
+        ]
+        q_tokens = list(dict.fromkeys(c_tokens + ctx_tokens))
+        search_q = " ".join(q_tokens[:6]) or clause.strip()
+        if len(targets) >= 2:
+            ctx_phrase = f" {context_suffix}" if context_suffix else ""
+            sub_q = f"What is the mechanism, empirical performance, failure modes, and experimental evidence for {clause}{ctx_phrase}?"
+        else:
+            sub_q = clause.strip() if clause.strip().endswith("?") else f"{clause.strip()}?"
+
+        overlaps = [
+            _detect_objective_overlap(label, other_label)
+            for j, other_label in enumerate(labels)
+            if j != (idx - 1)
+        ]
+        overlap_note = " ".join(n for n in overlaps if n).strip()
+
+        spec = ObjectiveSpec(
+            objective_id=f"obj-{idx}",
+            label=label,
+            query=search_q,
+            sub_question=sub_q,
+            comparison_dimensions=dims if q_type in ("comparison", "literature_review") else dims[:3],
+            overlap_note=overlap_note,
+            required_evidence_count=1,
+        )
+        objectives.append(spec.model_dump())
+
+    return objectives
+
+
 def extract_question_facets(question: str, sub_questions: Optional[list[str]] = None) -> list[str]:
     """Extract clean, human-readable topical facets or section titles for any research question."""
     facets: list[str] = []
 
-    # 1. Split question on comparative / compound conjunctions ('and', 'vs', 'versus', 'compared to', sentences)
-    clauses = re.split(
+    comp_clauses, _ = _extract_comparison_clauses(question)
+    clauses = comp_clauses if len(comp_clauses) >= 2 else re.split(
         r"[.?!;,]\s+|\b(?:versus|vs\.?|compared\s+to|as\s+well\s+as|and)\b",
         question,
         flags=re.IGNORECASE,
@@ -129,19 +258,19 @@ def extract_question_facets(question: str, sub_questions: Optional[list[str]] = 
         cl_lower = cl.strip().lower()
         if not cl_lower or "who were its authors" in cl_lower or "conclusions remain uncertain" in cl_lower or "published studies establish" in cl_lower:
             continue
-        title = _clean_phrase_to_title(cl)
+        title = _format_clause_label(cl)
         if title and len(title) >= 3 and title not in facets:
             facets.append(title)
 
     # 2. If sub-questions provided additional distinct facets
     if sub_questions and len(facets) < 2:
         for sq in sub_questions:
-            title = _clean_phrase_to_title(sq)
+            title = _format_clause_label(sq)
             if title and len(title) >= 3 and title not in facets:
                 facets.append(title)
 
     if facets:
-        return facets[:4]
+        return facets[:5]
 
     # 3. Fallback: group meaningful non-meta keywords
     tokens = [
@@ -162,6 +291,7 @@ class QueryPlan(TypedDict):
     title_guesses: list[str]
     sub_questions: list[str]
     target_concepts: list[str]
+    objectives: list[dict[str, Any]]
     plan_source: Optional[str]
     expected_titles: Optional[list[str]]
     planner_provider: Optional[str]
@@ -316,7 +446,8 @@ _CANONICAL_SEEDS: list[tuple[re.Pattern, list[str], list[str]]] = [
 def fallback_query_planner(question: str) -> QueryPlan:
     """
     Deterministic rule-based query generator when LLM is unavailable or fails.
-    Extracts dynamic facets, concepts, sub-questions, and keyword queries without hardcoded topics.
+    Extracts dynamic facets, structured ObjectiveSpec items, sub-questions,
+    and per-objective keyword queries without hardcoded topics.
     """
     q_type = classify_question_type(question)
 
@@ -325,32 +456,47 @@ def fallback_query_planner(question: str) -> QueryPlan:
     meaningful = [t for t in tokens if len(t) > 2 and t not in STOP_WORDS]
     keywords = [t for t in meaningful if t not in META_WORDS]
 
-    # 2. Dynamic sub-question generation based on question structure
-    sub_questions = []
-    compound_parts = re.split(r"\b(?:and|in terms of|as well as|compared to|versus|vs\.?)\b", question, flags=re.IGNORECASE)
-    if len(compound_parts) > 1:
-        for part in compound_parts[:3]:
-            p_clean = part.strip().rstrip("?").strip()
-            if len(p_clean.split()) >= 3:
-                if not any(p_clean.lower().startswith(w) for w in ["what", "how", "why", "which"]):
-                    sub_questions.append(f"What is the empirical evidence regarding {p_clean}?")
-                else:
-                    sub_questions.append(f"{p_clean}?")
+    # 2. Structured clause decomposition & ObjectiveSpec construction
+    comp_clauses, context_suffix = _extract_comparison_clauses(question)
+    objectives = _build_objectives(question, comp_clauses, context_suffix, q_type)
+
+    sub_questions = [obj["sub_question"] for obj in objectives if obj.get("sub_question")]
+    if not sub_questions:
+        compound_parts = re.split(
+            r"\s*,\s*(?:and\s+)?|\b(?:and|in terms of|as well as|compared to|versus|vs\.?)\b",
+            question,
+            flags=re.IGNORECASE,
+        )
+        if len(compound_parts) > 1:
+            for part in compound_parts[:5]:
+                p_clean = part.strip().rstrip("?").strip()
+                if len(p_clean.split()) >= 2 or len(p_clean) >= 4:
+                    if not any(p_clean.lower().startswith(w) for w in ["what", "how", "why", "which"]):
+                        sub_questions.append(f"What is the empirical evidence regarding {p_clean}?")
+                    else:
+                        sub_questions.append(f"{p_clean}?")
     if not sub_questions:
         sub_questions = [question.strip()]
 
     # 3. Dynamic facet extraction
-    facets = extract_question_facets(question, sub_questions)
+    facets = [obj["label"] for obj in objectives if obj.get("label")]
+    if len(facets) < 2:
+        facets = extract_question_facets(question, sub_questions)
 
     queries: list[str] = []
     title_guesses: list[str] = []
+
+    # Per-objective queries go first so no objective is starved
+    for obj in objectives:
+        oq = (obj.get("query") or "").strip()
+        if oq and oq not in queries:
+            queries.append(oq)
 
     # Seed list of well-known papers for deterministic fallback guidance when enabled
     if getattr(settings, "SEED_PAPERS_ENABLED", True):
         lower_q = question.lower()
         for pat, seed_qs, seed_titles in _CANONICAL_SEEDS:
             if pat.pattern == r"\btransformer\b":
-                # Only match generic Transformer architecture when not asking about a specific variant (ViT, BERT, T5, Switch, Swin, Longformer)
                 if any(v in lower_q for v in ("vision transformer", "vit", "bert", "switch transformer", "mixture-of-experts", "mixture of experts", "t5", "text-to-text", "swin", "longformer", "roformer")):
                     continue
             if pat.search(lower_q):
@@ -361,7 +507,7 @@ def fallback_query_planner(question: str) -> QueryPlan:
                     if st not in title_guesses:
                         title_guesses.append(st)
 
-    # 4. Generate independent topical keyword queries per facet (without polluting facet 2 with facet 1's keywords)
+    # 4. Additional independent topical keyword queries per facet
     shared_domain_words = [
         w for w in keywords
         if w in ("language", "models", "llm", "llms", "neural", "networks", "vision", "image", "protein", "quantum")
@@ -380,7 +526,7 @@ def fallback_query_planner(question: str) -> QueryPlan:
             queries.append(broad_kw)
 
     # Target concepts derived dynamically from facets and keywords
-    target_concepts = [f.title() for f in facets]
+    target_concepts = list(facets)
     for kw in keywords[:4]:
         kw_cap = kw.capitalize()
         if kw_cap not in target_concepts:
@@ -392,8 +538,9 @@ def fallback_query_planner(question: str) -> QueryPlan:
         "question_type": q_type,
         "queries": unique_queries[:6],
         "title_guesses": title_guesses[:3],
-        "sub_questions": sub_questions[:3],
+        "sub_questions": sub_questions[:5],
         "target_concepts": target_concepts[:8],
+        "objectives": objectives,
         "plan_source": "dynamic_fallback_planner",
         "expected_titles": title_guesses[:3],
         "planner_provider": "deterministic",
@@ -435,8 +582,7 @@ async def plan_research_queries(question: str) -> QueryPlan:
         planner_model = get_provider_model(planner_provider) if raw else "none"
 
         if not raw or not raw.strip():
-            logger.info("[QueryPlanner] Fallback plan used: LLM returned empty reply or unavailable")
-            plan["sub_questions"] = [question.strip()]
+            logger.info("[QueryPlanner] Using deterministic multi-objective plan (LLM unavailable or fast planner enabled)")
         else:
             match = re.search(r"\{.*\}", raw, re.DOTALL)
             if match:
@@ -447,14 +593,17 @@ async def plan_research_queries(question: str) -> QueryPlan:
                     llm_titles = [str(t).strip() for t in data.get("title_guesses", []) if str(t).strip()]
 
                     if llm_subs:
-                        plan["sub_questions"] = llm_subs[:3]
+                        # Preserve objective count if deterministic decomposition found more distinct objectives
+                        if len(llm_subs) >= len(plan.get("sub_questions", [])):
+                            plan["sub_questions"] = llm_subs[:5]
+                            plan["objectives"] = _build_objectives(
+                                question, llm_subs[:5], "", plan["question_type"]
+                            )
                         used_llm = True
                     else:
-                        logger.warning("[QueryPlanner] Fallback plan used: LLM JSON contained no sub_questions")
-                        plan["sub_questions"] = [question.strip()]
+                        logger.warning("[QueryPlanner] Fallback sub_questions preserved: LLM JSON contained no sub_questions")
 
                     if llm_queries:
-                        # Prioritize LLM-generated queries while preserving seed/fallback coverage up to 6 queries
                         merged_queries = list(dict.fromkeys(llm_queries + plan["queries"]))
                         plan["queries"] = merged_queries[:6]
                         used_llm = True
@@ -464,14 +613,11 @@ async def plan_research_queries(question: str) -> QueryPlan:
                             if t not in plan["title_guesses"]:
                                 plan["title_guesses"].append(t)
                 except Exception as json_err:
-                    logger.warning("[QueryPlanner] Fallback plan used: invalid JSON in LLM reply (%s)", json_err)
-                    plan["sub_questions"] = [question.strip()]
+                    logger.warning("[QueryPlanner] Fallback plan preserved: invalid JSON in LLM reply (%s)", json_err)
             else:
-                logger.warning("[QueryPlanner] Fallback plan used: invalid JSON / no JSON object found in LLM reply")
-                plan["sub_questions"] = [question.strip()]
+                logger.warning("[QueryPlanner] Fallback plan preserved: no JSON object found in LLM reply")
     except Exception as exc:
-        logger.warning("[QueryPlanner] Fallback plan used: exception during LLM query planning (%s)", exc)
-        plan["sub_questions"] = [question.strip()]
+        logger.warning("[QueryPlanner] Fallback plan preserved: exception during LLM query planning (%s)", exc)
 
     from .ranker import validate_title_guesses
     plan["title_guesses"] = validate_title_guesses(plan.get("title_guesses", []))

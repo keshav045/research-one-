@@ -29,7 +29,7 @@ Infrastructure metrics:
 from __future__ import annotations
 
 import math
-from typing import Collection, Sequence, Set
+from typing import Any, Collection, Dict, Optional, Sequence, Set
 
 
 # ── Retrieval Metrics ─────────────────────────────────────────────────────────
@@ -304,15 +304,16 @@ def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_sec
     evidence_precision = compute_evidence_precision(verified_claims, candidate_claims)
     unsupported_rate = compute_unsupported_claim_rate(insufficient_claims, candidate_claims)
 
-    citation_integrity = getattr(inv, "citation_integrity", 100.0) or 100.0
-    citation_precision = min(1.0, max(0.0, citation_integrity / 100.0))
+    raw_denom = getattr(inv, "integrity_denominator", 0) or 0
+    citation_integrity = getattr(inv, "citation_integrity", 0.0) or 0.0
+    citation_precision = min(1.0, max(0.0, citation_integrity / 100.0)) if raw_denom > 0 or citation_integrity > 0 else 0.0
 
     evidence_cov = getattr(inv, "evidence_coverage", 0.0) or 0.0
     citation_recall = min(1.0, max(0.0, evidence_cov / 100.0))
 
     report = getattr(inv, "report", None)
     refs = getattr(report, "references", []) if report else []
-    ref_ids = [getattr(r, "id", str(idx)) for idx, r in enumerate(refs)]
+    ref_ids = [getattr(r, "canonical_id", None) or getattr(r, "id", str(idx)) for idx, r in enumerate(refs)]
     source_diversity = compute_source_diversity(ref_ids)
 
     full_text = getattr(inv, "full_text_papers", 0) or 0
@@ -322,11 +323,13 @@ def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_sec
         or getattr(inv, "papersAnalyzed", 0)
         or 0
     )
-    pdf_success = compute_pdf_success_rate(full_text, analyzed)
+    acquisition_records = getattr(inv, "acquisition_records", None) or []
+    pdf_attempted = sum(bool(record.attempted_urls) for record in acquisition_records)
+    pdf_success = compute_full_text_success_rate(full_text, pdf_attempted or (analyzed if not acquisition_records else 0))
 
     expected_facets = ground_truth_item.get("expected_facets", [])
     report_text_parts: list[str] = []
-    if report:
+    if report and getattr(inv, "status", "") in ("completed", "completed_with_warnings"):
         if getattr(report, "executiveSummary", None):
             report_text_parts.append(report.executiveSummary)
         for f in getattr(report, "findings", []):
@@ -337,24 +340,27 @@ def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_sec
     full_report_text = " ".join(report_text_parts)
     facet_cov = compute_facet_coverage(full_report_text, expected_facets)
 
+    gold_entries = ground_truth_item.get("gold_papers") or []
     ground_truth_keys = set(
         ground_truth_item.get("expected_arxiv", [])
         + ground_truth_item.get("expected_dois", [])
         + [t.lower().strip() for t in ground_truth_item.get("expected_titles", [])]
+        + [str(g.get("canonical_id", "")).lower().strip() for g in gold_entries if isinstance(g, dict) and g.get("canonical_id")]
     )
 
     hit = False
     for r in refs:
         t = getattr(r, "title", "").lower().strip()
         doi = getattr(r, "doi", "").lower().strip()
-        arxiv = getattr(r, "arxiv_id", "").lower().strip() if hasattr(r, "arxiv_id") else ""
-        if any(gk in t or (doi and gk == doi) or (arxiv and gk == arxiv) for gk in ground_truth_keys if gk):
+        arxiv = (getattr(r, "arxiv_id", None) or "").lower().strip()
+        cid = (getattr(r, "canonical_id", "") or "").lower().strip()
+        if any(gk in t or (doi and gk == doi) or (arxiv and gk == arxiv) or (cid and gk == cid) for gk in ground_truth_keys if gk):
             hit = True
             break
 
-    evidence_recall = 1.0 if hit else (0.5 if getattr(inv, "evidence_bearing_papers", 0) > 0 else 0.0)
+    evidence_recall = 1.0 if hit else 0.0
 
-    return summarize_metrics(
+    base = summarize_metrics(
         recall_5=1.0 if hit else 0.0,
         recall_10=1.0 if hit else 0.0,
         mrr=1.0 if hit else 0.0,
@@ -365,7 +371,212 @@ def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_sec
         citation_recall=citation_recall,
         unsupported_claim_rate=unsupported_rate,
         source_diversity=source_diversity,
-        pdf_success_rate=pdf_success,
+        pdf_success_rate=pdf_success or 0.0,
         latency_seconds=latency_seconds,
         facet_coverage=facet_cov,
     )
+    base["pdf_success_rate"] = pdf_success
+    if not report_text_parts or not expected_facets:
+        base["facet_coverage"] = None
+
+    # Honest v2 metrics preserving None/N/A semantics on empty denominators
+    audit = getattr(inv, "audit_results", None)
+    cov_obj = getattr(inv, "coverage_by_objective", None) or {}
+    cov_total = len(cov_obj)
+    cov_covered = sum(1 for v in cov_obj.values() if getattr(v, "status", "MISSING") != "MISSING")
+
+    audited_cnt = getattr(audit, "audited_claims_count", 0) if audit else (getattr(report, "integrity_denominator", 0) if report else 0)
+    sup_cnt = getattr(audit, "supported_claims_count", 0) if audit else (getattr(report, "integrity_numerator", 0) if report else 0)
+    unsup_cnt = getattr(audit, "unsupported_claims_count", 0) if audit else 0
+    contra_cnt = getattr(audit, "contradicted_claims_count", 0) if audit else (getattr(inv, "contradicted_claims", 0) or 0)
+
+    ft_share = getattr(inv, "full_text_claim_share", None)
+    ab_share = getattr(inv, "abstract_claim_share", None)
+    if report:
+        ft_share = report.full_text_claim_share if ft_share is None else ft_share
+        ab_share = report.abstract_claim_share if ab_share is None else ab_share
+    expected_abstain = ground_truth_item.get("expected_abstain")
+    actual_abstain = getattr(inv, "status", "") == "insufficient_evidence"
+
+    final_claim_links: list[dict[str, Any]] = []
+    if report and getattr(report, "evidence_appendix", None):
+        final_claim_links = [
+            {
+                "claim_id": e.claim_id,
+                "paper_id": e.paper_id,
+                "citation": e.citation,
+                "page_or_source": e.page_or_source,
+                "verdict": e.verdict,
+                "numerical_check": e.numerical_check,
+            }
+            for e in report.evidence_appendix
+        ]
+
+    base["v2_metrics"] = {
+        "full_text_success_rate": pdf_success,
+        "citation_validity": compute_citation_validity(sup_cnt, audited_cnt),
+        "objective_coverage": compute_objective_coverage(cov_covered, cov_total),
+        "unsupported_rate_v2": compute_unsupported_rate_v2(unsup_cnt, audited_cnt),
+        "contradiction_rate_v2": compute_contradiction_rate(contra_cnt, audited_cnt),
+        "full_text_claim_share": ft_share,
+        "abstract_claim_share": ab_share,
+        "citation_integrity_display": getattr(inv, "citation_integrity_display", "N/A"),
+        "abstention_accuracy": compute_abstention_accuracy(expected_abstain, actual_abstain) if expected_abstain is not None else None,
+        "audit_passed": getattr(audit, "passed", None) if audit else None,
+        "confusion_counts": {
+            "audited": audited_cnt,
+            "supported": sup_cnt,
+            "unsupported": unsup_cnt,
+            "contradicted": contra_cnt,
+        },
+        "gold_ids": sorted(ground_truth_keys),
+        "cited_paper_ids": ref_ids,
+        "final_claim_links": final_claim_links,
+    }
+    return base
+
+
+# ── Phase 4 v2 Honest Evaluation Metrics (N/A on empty denominator) ──────────
+
+
+def format_metric_value(val: Optional[float], as_percent: bool = True) -> str:
+    """Format an optional metric value cleanly; returns 'N/A' when denominator is empty."""
+    if val is None:
+        return "N/A"
+    return f"{val * 100:.1f}%" if as_percent else f"{val:.4f}"
+
+
+def compute_precision_at_k(
+    retrieved: Sequence[str],
+    ground_truth: Set[str],
+    k: int = 10,
+) -> Optional[float]:
+    """Fraction of top-k retrieved items present in ground_truth (None if ground_truth or k is empty)."""
+    if not ground_truth or k <= 0 or not retrieved:
+        return None
+    top_k = list(retrieved[:k])
+    hits = len(set(top_k) & ground_truth)
+    return round(hits / len(top_k), 4)
+
+
+def compute_recall_at_k_honest(
+    retrieved: Sequence[str],
+    ground_truth: Set[str],
+    k: int = 10,
+) -> Optional[float]:
+    """Recall@K returning None ('N/A') when ground_truth set is empty."""
+    if not ground_truth or k <= 0:
+        return None
+    top_k = set(retrieved[:k])
+    return round(len(top_k & ground_truth) / len(ground_truth), 4)
+
+
+def compute_graded_ndcg_at_k(
+    retrieved: Sequence[str],
+    relevance_grades: Dict[str, float],
+    k: int = 10,
+) -> Optional[float]:
+    """Graded NDCG@K using (2^rel - 1) / log2(rank + 1); returns None when relevance_grades is empty."""
+    if not relevance_grades or k <= 0:
+        return None
+    dcg = 0.0
+    seen: set[str] = set()
+    for rank, item in enumerate(retrieved[:k], start=1):
+        if item in seen:
+            continue
+        seen.add(item)
+        rel = float(relevance_grades.get(item, 0.0))
+        if rel > 0.0:
+            dcg += ((2.0 ** rel) - 1.0) / math.log2(rank + 1)
+
+    ideal_rels = sorted([float(r) for r in relevance_grades.values() if float(r) > 0.0], reverse=True)[:k]
+    idcg = sum(((2.0 ** rel) - 1.0) / math.log2(rank + 1) for rank, rel in enumerate(ideal_rels, start=1))
+    if idcg <= 0.0:
+        return None
+    return round(dcg / idcg, 4)
+
+
+def compute_full_text_success_rate(full_text_count: int, attempted_count: int) -> Optional[float]:
+    """Fraction of attempted papers achieving full-text parsing; None when attempted_count == 0."""
+    if attempted_count <= 0:
+        return None
+    return round(min(1.0, max(0.0, full_text_count / attempted_count)), 4)
+
+
+def compute_claim_prf1(tp: int, fp: int, fn: int) -> dict[str, Optional[float]]:
+    """Precision, recall, and F1 over extracted claims; returns None when denominator is zero."""
+    prec = round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
+    rec = round(tp / (tp + fn), 4) if (tp + fn) > 0 else None
+    f1 = round((2 * prec * rec) / (prec + rec), 4) if (prec is not None and rec is not None and (prec + rec) > 0) else None
+    return {"precision": prec, "recall": rec, "f1": f1}
+
+
+def compute_citation_validity(valid_count: int, total_markers: int) -> Optional[float]:
+    """Share of inline citation markers/sentences valid against evidence; None when total == 0."""
+    if total_markers <= 0:
+        return None
+    return round(min(1.0, max(0.0, valid_count / total_markers)), 4)
+
+
+def compute_citation_completeness(cited_sentences: int, total_claim_sentences: int) -> Optional[float]:
+    """Share of factual sentences carrying a citation marker; None when total_claim_sentences == 0."""
+    if total_claim_sentences <= 0:
+        return None
+    return round(min(1.0, max(0.0, cited_sentences / total_claim_sentences)), 4)
+
+
+def compute_numerical_accuracy(passed_num: int, total_num_claims: int) -> Optional[float]:
+    """Fraction of numeric/benchmark claims passing deterministic numeric check; None if total == 0."""
+    if total_num_claims <= 0:
+        return None
+    return round(min(1.0, max(0.0, passed_num / total_num_claims)), 4)
+
+
+def compute_objective_coverage(covered_objectives: int, total_objectives: int) -> Optional[float]:
+    """Fraction of planned objectives with verified evidence; None if total_objectives == 0."""
+    if total_objectives <= 0:
+        return None
+    return round(min(1.0, max(0.0, covered_objectives / total_objectives)), 4)
+
+
+def compute_unsupported_rate_v2(unsupported: int, total_audited: int) -> Optional[float]:
+    """Separate unsupported rate (None if 0 audited)."""
+    if total_audited <= 0:
+        return None
+    return round(min(1.0, max(0.0, unsupported / total_audited)), 4)
+
+
+def compute_contradiction_rate(contradicted: int, total_audited: int) -> Optional[float]:
+    """Separate contradiction rate (None if 0 audited)."""
+    if total_audited <= 0:
+        return None
+    return round(min(1.0, max(0.0, contradicted / total_audited)), 4)
+
+
+def compute_provenance_shares(full_text_claims: int, abstract_claims: int) -> dict[str, Optional[float]]:
+    """Report full_text vs abstract_only claim share separately (None when 0 claims)."""
+    tot = full_text_claims + abstract_claims
+    if tot <= 0:
+        return {"full_text_claim_share": None, "abstract_claim_share": None}
+    return {
+        "full_text_claim_share": round(full_text_claims / tot, 4),
+        "abstract_claim_share": round(abstract_claims / tot, 4),
+    }
+
+
+def compute_abstention_accuracy(is_unanswerable: bool, abstained: bool) -> Optional[float]:
+    """Return 1.0 when expected abstention matches outcome (None if not an unanswerable test)."""
+    if not is_unanswerable:
+        return None
+    return 1.0 if abstained else 0.0
+
+
+def compute_percentile_latencies(latencies_seconds: Sequence[float]) -> dict[str, Optional[float]]:
+    """Compute p50 and p95 latencies cleanly."""
+    vals = sorted(float(x) for x in latencies_seconds if x is not None and x >= 0.0)
+    if not vals:
+        return {"p50": None, "p95": None}
+    n = len(vals)
+    p50_idx = min(n - 1, int(0.50 * (n - 1)))
+    p95_idx = min(n - 1, int(math.ceil(0.95 * (n - 1))))
+    return {"p50": round(vals[p50_idx], 3), "p95": round(vals[p95_idx], 3)}

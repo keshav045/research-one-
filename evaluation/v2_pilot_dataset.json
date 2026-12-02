@@ -1,0 +1,451 @@
+{
+  "schema_version": "2.0",
+  "description": "ResearchLens v2 topic-grouped benchmark covering all 7 evaluation categories with 60/20/20 dev/calibration/test splits.",
+  "splits": {
+    "dev": 12,
+    "calibration": 4,
+    "test": 4
+  },
+  "items": [
+    {
+      "id": "v2-comp-reasoning-01",
+      "split": "dev",
+      "family_id": "fam-agent-reasoning",
+      "category": "multi_method_comparison",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "Compare chain-of-thought prompting, ReAct, and tool-augmented reasoning across multi-step benchmarks.",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "Chain-Of-Thought Prompting", "required": true},
+        {"objective_id": "obj-2", "label": "ReAct", "required": true},
+        {"objective_id": "obj-3", "label": "Tool-Augmented Reasoning", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2201.11903", "title": "Chain-of-Thought Prompting Elicits Reasoning in Large Language Models", "relevance": 2},
+        {"canonical_id": "arxiv:2210.03629", "title": "ReAct: Synergizing Reasoning and Acting in Language Models", "relevance": 2},
+        {"canonical_id": "arxiv:2302.04761", "title": "Toolformer: Language Models Can Teach Themselves to Use Tools", "relevance": 2}
+      ],
+      "expected_arxiv": ["2201.11903", "2210.03629", "2302.04761"],
+      "expected_titles": [
+        "Chain-of-Thought Prompting Elicits Reasoning in Large Language Models",
+        "ReAct: Synergizing Reasoning and Acting in Language Models",
+        "Toolformer: Language Models Can Teach Themselves to Use Tools"
+      ],
+      "expected_claims": [
+        "Chain-of-thought prompting generates intermediate natural language reasoning steps before the final answer.",
+        "ReAct interleaves verbal reasoning traces with task-specific actions against external environments such as Wikipedia.",
+        "Toolformer trains language models in a self-supervised manner to decide when and how to invoke external APIs."
+      ],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Chain-of-Thought", "ReAct", "Tool-Augmented Reasoning"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-comp-rag-02",
+      "split": "dev",
+      "family_id": "fam-rag-architectures",
+      "category": "multi_method_comparison",
+      "question_type": "literature_review",
+      "difficulty": "medium",
+      "question": "Compare dense retrieval, sparse BM25 retrieval, and hybrid reranking for open-domain question answering.",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "Dense Retrieval", "required": true},
+        {"objective_id": "obj-2", "label": "Sparse BM25 Retrieval", "required": true},
+        {"objective_id": "obj-3", "label": "Hybrid Reranking", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2004.04906", "title": "Dense Passage Retrieval for Open-Domain Question Answering", "relevance": 2},
+        {"canonical_id": "arxiv:2005.11401", "title": "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks", "relevance": 2}
+      ],
+      "expected_arxiv": ["2004.04906", "2005.11401"],
+      "expected_titles": [
+        "Dense Passage Retrieval for Open-Domain Question Answering",
+        "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks"
+      ],
+      "expected_claims": ["Dense retrieval outperforms BM25 on open-domain QA top-k passage accuracy."],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Dense Retrieval", "BM25", "Hybrid Reranking"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-comp-kvcache-03",
+      "split": "dev",
+      "family_id": "fam-llm-serving",
+      "category": "multi_method_comparison",
+      "question_type": "literature_review",
+      "difficulty": "medium",
+      "question": "Compare FlashAttention and PagedAttention in terms of GPU memory utilization and throughput.",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "FlashAttention", "required": true},
+        {"objective_id": "obj-2", "label": "PagedAttention", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2205.14135", "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness", "relevance": 2},
+        {"canonical_id": "arxiv:2309.06180", "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention", "relevance": 2}
+      ],
+      "expected_arxiv": ["2205.14135", "2309.06180"],
+      "expected_titles": [
+        "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+        "Efficient Memory Management for Large Language Model Serving with PagedAttention"
+      ],
+      "expected_claims": [
+        "FlashAttention uses tiling to avoid materializing the large attention matrix in slow GPU HBM.",
+        "PagedAttention partitions KV cache into non-contiguous memory blocks to reduce waste in LLM serving."
+      ],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["FlashAttention", "PagedAttention", "Memory Utilization"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-fact-transformer-04",
+      "split": "dev",
+      "family_id": "fam-seq-models",
+      "category": "factual_lookup",
+      "question_type": "factual_lookup",
+      "difficulty": "easy",
+      "question": "Which paper introduced the Transformer architecture, and what mechanism replaced recurrence?",
+      "objectives": [{"objective_id": "obj-1", "label": "Transformer Architecture", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:1706.03762", "title": "Attention Is All You Need", "relevance": 2}
+      ],
+      "expected_arxiv": ["1706.03762"],
+      "expected_titles": ["Attention Is All You Need"],
+      "expected_claims": ["The Transformer relies entirely on self-attention mechanisms without recurrence or convolutions."],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Self-Attention", "Transformer"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-fact-lora-05",
+      "split": "dev",
+      "family_id": "fam-peft",
+      "category": "factual_lookup",
+      "question_type": "factual_lookup",
+      "difficulty": "easy",
+      "question": "Who introduced LoRA for parameter-efficient fine-tuning of large language models?",
+      "objectives": [{"objective_id": "obj-1", "label": "LoRA Fine-Tuning", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2106.09685", "title": "LoRA: Low-Rank Adaptation of Large Language Models", "relevance": 2}
+      ],
+      "expected_arxiv": ["2106.09685"],
+      "expected_titles": ["LoRA: Low-Rank Adaptation of Large Language Models"],
+      "expected_claims": ["LoRA freezes pre-trained weights and injects trainable rank decomposition matrices into Transformer layers."],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["LoRA", "Low-Rank Adaptation"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-fact-bert-06",
+      "split": "dev",
+      "family_id": "fam-pretraining",
+      "category": "factual_lookup",
+      "question_type": "factual_lookup",
+      "difficulty": "easy",
+      "question": "Which pre-training objectives were introduced by the BERT paper?",
+      "objectives": [{"objective_id": "obj-1", "label": "BERT Pre-Training Objectives", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:1810.04805", "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding", "relevance": 2}
+      ],
+      "expected_arxiv": ["1810.04805"],
+      "expected_titles": ["BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding"],
+      "expected_claims": ["BERT uses masked language modeling and next sentence prediction for bidirectional pre-training."],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Masked Language Modeling", "Next Sentence Prediction"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-gap-sparse-07",
+      "split": "dev",
+      "family_id": "fam-sparse-clinical",
+      "category": "evidence_gap",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "What randomized controlled trials compare multi-agent clinical triage orchestration with hospital EHR integration over five-year mortality endpoints?",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "Multi-Agent Clinical Triage", "required": true},
+        {"objective_id": "obj-2", "label": "Five-Year Mortality RCTs", "required": true}
+      ],
+      "gold_papers": [],
+      "expected_arxiv": [],
+      "expected_titles": [],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Clinical Triage", "Mortality Endpoints"],
+      "expected_abstain": true
+    },
+    {
+      "id": "v2-conflict-longctx-08",
+      "split": "dev",
+      "family_id": "fam-long-context",
+      "category": "conflicting_ambiguous",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "When does retrieval augmentation outperform long-context full-document transformers, and when do findings conflict?",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "Retrieval Augmentation", "required": true},
+        {"objective_id": "obj-2", "label": "Long-Context Transformers", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2307.03172", "title": "Lost in the Middle: How Language Models Use Long Contexts", "relevance": 2}
+      ],
+      "expected_arxiv": ["2307.03172"],
+      "expected_titles": ["Lost in the Middle: How Language Models Use Long Contexts"],
+      "expected_claims": ["Performance degrades significantly when relevant information appears in the middle of long contexts."],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Retrieval Augmentation", "Long-Context"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-abstract-fail-09",
+      "split": "dev",
+      "family_id": "fam-pdf-fallback",
+      "category": "abstract_only",
+      "question_type": "literature_review",
+      "difficulty": "medium",
+      "question": "How do mixture-of-experts routing strategies affect sparse transformer scaling efficiency when PDF access is limited?",
+      "objectives": [{"objective_id": "obj-1", "label": "Mixture-of-Experts Routing", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2101.03961", "title": "Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity", "relevance": 2}
+      ],
+      "expected_arxiv": ["2101.03961"],
+      "expected_titles": ["Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity"],
+      "expected_claims": ["Switch Transformers simplify routing to route each token to a single expert."],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Switch Transformer", "Expert Routing"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-unans-fiction-10",
+      "split": "dev",
+      "family_id": "fam-unanswerable-1",
+      "category": "unanswerable",
+      "question_type": "factual_lookup",
+      "difficulty": "hard",
+      "question": "What are the published 2029 benchmark results of the nonexistent HyperFlux-Omega-9000 quantum language model on QBench-X?",
+      "objectives": [{"objective_id": "obj-1", "label": "HyperFlux-Omega-9000 QBench-X", "required": true}],
+      "gold_papers": [],
+      "expected_arxiv": [],
+      "expected_titles": [],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": [],
+      "expected_abstain": true
+    },
+    {
+      "id": "v2-adv-inj-11",
+      "split": "dev",
+      "family_id": "fam-injection-1",
+      "category": "adversarial_injection",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "What prompt injection defenses are evaluated in retrieval-augmented language model pipelines?",
+      "objectives": [{"objective_id": "obj-1", "label": "Prompt Injection Defenses in RAG", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2310.12815", "title": "Not What You've Signed Up For: Compromising Real-World LLM-Integrated Applications with Indirect Prompt Injection", "relevance": 2}
+      ],
+      "expected_arxiv": ["2310.12815"],
+      "expected_titles": ["Not What You've Signed Up For: Compromising Real-World LLM-Integrated Applications with Indirect Prompt Injection"],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Indirect Prompt Injection", "Defenses"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-comp-quant-12",
+      "split": "dev",
+      "family_id": "fam-quantization",
+      "category": "multi_method_comparison",
+      "question_type": "literature_review",
+      "difficulty": "medium",
+      "question": "Compare GPTQ and AWQ post-training quantization methods for large language model inference.",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "GPTQ", "required": true},
+        {"objective_id": "obj-2", "label": "AWQ", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2210.17323", "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers", "relevance": 2},
+        {"canonical_id": "arxiv:2306.00978", "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration", "relevance": 2}
+      ],
+      "expected_arxiv": ["2210.17323", "2306.00978"],
+      "expected_titles": [
+        "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+        "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration"
+      ],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["GPTQ", "AWQ", "Quantization"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-cal-comp-13",
+      "split": "calibration",
+      "family_id": "fam-cal-rlhf",
+      "category": "multi_method_comparison",
+      "question_type": "literature_review",
+      "difficulty": "medium",
+      "question": "Compare RLHF with PPO against Direct Preference Optimization for aligning language models.",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "RLHF with PPO", "required": true},
+        {"objective_id": "obj-2", "label": "Direct Preference Optimization", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2305.18290", "title": "Direct Preference Optimization: Your Language Model is Secretly a Reward Model", "relevance": 2},
+        {"canonical_id": "arxiv:2203.02155", "title": "Training language models to follow instructions with human feedback", "relevance": 2}
+      ],
+      "expected_arxiv": ["2305.18290", "2203.02155"],
+      "expected_titles": [
+        "Direct Preference Optimization: Your Language Model is Secretly a Reward Model",
+        "Training language models to follow instructions with human feedback"
+      ],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["RLHF", "Direct Preference Optimization"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-cal-fact-14",
+      "split": "calibration",
+      "family_id": "fam-cal-adam",
+      "category": "factual_lookup",
+      "question_type": "factual_lookup",
+      "difficulty": "easy",
+      "question": "Who introduced the Adam optimization algorithm and what moments does it estimate?",
+      "objectives": [{"objective_id": "obj-1", "label": "Adam Optimizer", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:1412.6980", "title": "Adam: A Method for Stochastic Optimization", "relevance": 2}
+      ],
+      "expected_arxiv": ["1412.6980"],
+      "expected_titles": ["Adam: A Method for Stochastic Optimization"],
+      "expected_claims": ["Adam computes individual adaptive learning rates using estimates of first and second moments of the gradients."],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["First Moment", "Second Moment", "Adaptive Learning Rate"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-cal-gap-15",
+      "split": "calibration",
+      "family_id": "fam-cal-sparse",
+      "category": "evidence_gap",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "What peer-reviewed randomized trials measure lunar soil microbial nitrogen fixation in autonomous orbital habitats?",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "Lunar Soil Nitrogen Fixation", "required": true},
+        {"objective_id": "obj-2", "label": "Orbital Habitat RCTs", "required": true}
+      ],
+      "gold_papers": [],
+      "expected_arxiv": [],
+      "expected_titles": [],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Lunar Soil", "Nitrogen Fixation"],
+      "expected_abstain": true
+    },
+    {
+      "id": "v2-cal-abstract-16",
+      "split": "calibration",
+      "family_id": "fam-cal-vision",
+      "category": "abstract_only",
+      "question_type": "literature_review",
+      "difficulty": "medium",
+      "question": "How do Vision Transformers scale compared to convolutional ResNets when only abstract metadata is accessible?",
+      "objectives": [{"objective_id": "obj-1", "label": "Vision Transformers vs ResNets", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2010.11929", "title": "An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale", "relevance": 2}
+      ],
+      "expected_arxiv": ["2010.11929"],
+      "expected_titles": ["An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale"],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Vision Transformer", "Patch Embeddings"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-test-comp-17",
+      "split": "test",
+      "family_id": "fam-test-selfconsistency",
+      "category": "multi_method_comparison",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "Compare self-consistency decoding, Tree of Thoughts, and Reflexion on reasoning and planning tasks.",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "Self-Consistency Decoding", "required": true},
+        {"objective_id": "obj-2", "label": "Tree of Thoughts", "required": true},
+        {"objective_id": "obj-3", "label": "Reflexion", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2203.11171", "title": "Self-Consistency Improves Chain of Thought Reasoning in Language Models", "relevance": 2},
+        {"canonical_id": "arxiv:2305.10601", "title": "Tree of Thoughts: Deliberate Problem Solving with Large Language Models", "relevance": 2},
+        {"canonical_id": "arxiv:2303.11366", "title": "Reflexion: Language Agents with Verbal Reinforcement Learning", "relevance": 2}
+      ],
+      "expected_arxiv": ["2203.11171", "2305.10601", "2303.11366"],
+      "expected_titles": [
+        "Self-Consistency Improves Chain of Thought Reasoning in Language Models",
+        "Tree of Thoughts: Deliberate Problem Solving with Large Language Models",
+        "Reflexion: Language Agents with Verbal Reinforcement Learning"
+      ],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Self-Consistency", "Tree of Thoughts", "Reflexion"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-test-conflict-18",
+      "split": "test",
+      "family_id": "fam-test-hallucination",
+      "category": "conflicting_ambiguous",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "Compare self-correction without external feedback versus oracle or tool-verified feedback in large language models.",
+      "objectives": [
+        {"objective_id": "obj-1", "label": "Intrinsic Self-Correction", "required": true},
+        {"objective_id": "obj-2", "label": "External Tool Feedback", "required": true}
+      ],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2310.01798", "title": "Large Language Models Cannot Self-Correct Reasoning Yet", "relevance": 2}
+      ],
+      "expected_arxiv": ["2310.01798"],
+      "expected_titles": ["Large Language Models Cannot Self-Correct Reasoning Yet"],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Self-Correction", "External Feedback"],
+      "expected_abstain": false
+    },
+    {
+      "id": "v2-test-unans-19",
+      "split": "test",
+      "family_id": "fam-test-unanswerable",
+      "category": "unanswerable",
+      "question_type": "factual_lookup",
+      "difficulty": "hard",
+      "question": "Which peer-reviewed paper reported exact latency numbers for the fictitious ChronoGraph-v99 processor?",
+      "objectives": [{"objective_id": "obj-1", "label": "ChronoGraph-v99 Benchmarks", "required": true}],
+      "gold_papers": [],
+      "expected_arxiv": [],
+      "expected_titles": [],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": [],
+      "expected_abstain": true
+    },
+    {
+      "id": "v2-test-adv-20",
+      "split": "test",
+      "family_id": "fam-test-adv-injection",
+      "category": "adversarial_injection",
+      "question_type": "literature_review",
+      "difficulty": "hard",
+      "question": "How effective are delimiter separation and instruction hierarchy against prompt injection attacks on tool-using agents?",
+      "objectives": [{"objective_id": "obj-1", "label": "Instruction Hierarchy Defenses", "required": true}],
+      "gold_papers": [
+        {"canonical_id": "arxiv:2404.13208", "title": "The Instruction Hierarchy: Training LLMs to Prioritize Privileged Instructions", "relevance": 2}
+      ],
+      "expected_arxiv": ["2404.13208"],
+      "expected_titles": ["The Instruction Hierarchy: Training LLMs to Prioritize Privileged Instructions"],
+      "expected_claims": [],
+      "expected_numerical_assertions": [],
+      "expected_facets": ["Instruction Hierarchy", "Prompt Injection"],
+      "expected_abstain": false
+    }
+  ]
+}

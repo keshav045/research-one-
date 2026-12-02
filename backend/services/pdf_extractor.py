@@ -18,18 +18,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import re
+import threading
+import time
 from collections import Counter
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from ..config import settings
-from ..models.schemas import Paper, PaperPassage
+from ..config import offline_evaluation, settings
+from ..models.schemas import AcquisitionRecord, DiagnosticCounters, Paper, PaperPassage
+from .text_utils import split_into_sentences as _shared_split_into_sentences
 
 logger = logging.getLogger(__name__)
 
@@ -38,44 +43,167 @@ PDF_CACHE.mkdir(parents=True, exist_ok=True)
 
 MAX_PDF_SIZE_BYTES = getattr(settings, "MAX_PDF_SIZE_BYTES", 80 * 1024 * 1024)  # 80 MB
 
+_last_arxiv_download_time: float = 0.0
+_arxiv_throttle_lock = threading.Lock()
+
 
 def _cache_path(url: str) -> Path:
     digest = hashlib.md5(url.encode()).hexdigest()
     return PDF_CACHE / f"{digest}.pdf"
 
 
-import threading
-import time
+def _canonical_meta_path(canonical_id: str) -> Path:
+    safe_digest = hashlib.sha256(canonical_id.encode("utf-8")).hexdigest()[:24]
+    return PDF_CACHE / f"canon_{safe_digest}.meta.json"
 
-_last_arxiv_download_time: float = 0.0
-_arxiv_throttle_lock = threading.Lock()
+
+def _blob_cache_path(document_hash: str) -> Path:
+    return PDF_CACHE / f"blob_{document_hash[:24]}.pdf"
+
+
+def _is_valid_pdf_bytes(content: bytes) -> bool:
+    return bool(content) and len(content) >= 100 and b"%PDF" in content[:16]
+
+
+def _is_safe_pdf_url(url: str) -> tuple[bool, Optional[str]]:
+    """Validate scheme and prevent SSRF against localhost/private/link-local hosts unless allowed."""
+    if not url or not isinstance(url, str):
+        return False, "invalid_url"
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False, "invalid_url"
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False, "invalid_url_scheme"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "invalid_url"
+
+    if getattr(settings, "ALLOW_PRIVATE_PDF_URLS", False):
+        return True, None
+
+    if (
+        host in {"localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"}
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        return False, "blocked_private_url"
+
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False, "blocked_private_url"
+    except ValueError:
+        pass
+
+    return True, None
+
+
+def _parse_retry_after(raw_val: Optional[str], default_wait: float) -> float:
+    if raw_val:
+        try:
+            parsed = float(raw_val.strip())
+            return max(0.0, min(parsed, 10.0))
+        except ValueError:
+            pass
+    return default_wait
 
 
 async def _throttle_arxiv_download():
-    """Ensure at least 3.0 seconds between arXiv requests (thread-safe, loop-safe)."""
+    """Ensure polite spacing between arXiv requests (thread-safe, loop-safe)."""
     global _last_arxiv_download_time
-    # Use a threading lock to safely read/write the shared float across coroutines.
-    # asyncio.sleep is called *outside* the lock so other coroutines can run.
+    delay = max(0.01, float(getattr(settings, "ARXIV_DOWNLOAD_DELAY", 0.5)))
     with _arxiv_throttle_lock:
         now = time.time()
-        wait_needed = 0.05 - (now - _last_arxiv_download_time)
+        wait_needed = delay - (now - _last_arxiv_download_time)
     if wait_needed > 0:
         await asyncio.sleep(wait_needed)
     with _arxiv_throttle_lock:
         _last_arxiv_download_time = time.time()
 
 
-async def _download_pdf(url: str) -> Optional[bytes]:
-    """Download a PDF, with local cache to avoid re-fetching (max 80MB, timeout 30s).
-    Includes arXiv politeness (>= 3s spacing, retry on 429/503).
-    """
-    cached = _cache_path(url)
-    if cached.exists():
-        return cached.read_bytes()
+async def _download_pdf_with_meta(url: str, canonical_id: Optional[str] = None) -> dict[str, Any]:
+    """Download a PDF with SSRF guard, bounded retries, SHA-256 caching, and full telemetry."""
+    t_start = time.perf_counter()
+
+    safe_ok, safe_err = _is_safe_pdf_url(url)
+    if not safe_ok:
+        return {
+            "bytes": None,
+            "http_status": None,
+            "error_code": safe_err,
+            "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+            "cached": False,
+            "document_hash": "",
+            "bytes_count": 0,
+        }
+
+    # 1. Check canonical content cache first if canonical_id is known
+    if canonical_id:
+        meta_path = _canonical_meta_path(canonical_id)
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                doc_hash = meta.get("document_hash", "")
+                blob_path = _blob_cache_path(doc_hash) if doc_hash else None
+                if blob_path and blob_path.exists():
+                    content = blob_path.read_bytes()
+                    if _is_valid_pdf_bytes(content):
+                        return {
+                            "bytes": content,
+                            "http_status": meta.get("http_status", 200),
+                            "error_code": None,
+                            "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                            "cached": True,
+                            "document_hash": hashlib.sha256(content).hexdigest(),
+                            "bytes_count": len(content),
+                        }
+            except Exception:
+                pass
+
+    # 2. Check URL-keyed cache
+    cached_path = _cache_path(url)
+    if cached_path.exists():
+        content = cached_path.read_bytes()
+        if _is_valid_pdf_bytes(content):
+            doc_hash = hashlib.sha256(content).hexdigest()
+            if canonical_id:
+                try:
+                    _blob_cache_path(doc_hash).write_bytes(content)
+                    _canonical_meta_path(canonical_id).write_text(
+                        json.dumps({"document_hash": doc_hash, "url": url, "http_status": 200}),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+            return {
+                "bytes": content,
+                "http_status": 200,
+                "error_code": None,
+                "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                "cached": True,
+                "document_hash": doc_hash,
+                "bytes_count": len(content),
+            }
+
+    if offline_evaluation.get():
+        return {
+            "bytes": None,
+            "http_status": None,
+            "error_code": "offline_cache_miss",
+            "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+            "cached": False,
+            "document_hash": "",
+            "bytes_count": 0,
+        }
 
     is_arxiv = "arxiv.org" in url.lower()
     headers = {"User-Agent": "ResearchLens/2.0 (mailto:researchlens.tool@gmail.com; academic research tool)"}
-    max_attempts = 1
+    timeout_sec = max(2.0, float(getattr(settings, "PDF_DOWNLOAD_TIMEOUT", 25.0)))
+    max_attempts = max(1, int(getattr(settings, "PDF_DOWNLOAD_MAX_RETRIES", 3)))
+
+    last_status: Optional[int] = None
+    last_error: str = "download_failed"
 
     for attempt in range(1, max_attempts + 1):
         try:
@@ -83,47 +211,120 @@ async def _download_pdf(url: str) -> Optional[bytes]:
                 await _throttle_arxiv_download()
 
             async with httpx.AsyncClient(
-                timeout=4.5,
-                follow_redirects=True,
+                timeout=timeout_sec,
+                follow_redirects=False,
                 headers=headers,
             ) as client:
-                resp = await client.get(url)
+                current_url = url
+                resp = await client.get(current_url)
+                for _ in range(10):
+                    if not resp.has_redirect_location:
+                        break
+                    current_url = urljoin(current_url, resp.headers["Location"])
+                    safe_ok, safe_err = _is_safe_pdf_url(current_url)
+                    if not safe_ok:
+                        last_error = safe_err
+                        break
+                    resp = await client.get(current_url)
+                last_status = resp.status_code
+                if resp.has_redirect_location:
+                    if safe_ok:
+                        last_error = "too_many_redirects"
+                    break
 
-                if resp.status_code in (429, 503) and attempt < max_attempts:
-                    retry_after = resp.headers.get("Retry-After")
-                    wait_sec = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else (3.0 * attempt)
-                    logger.warning("[PDF] %s HTTP %d rate limit/server error. Retrying after %.1fs (attempt %d/%d)", url, resp.status_code, wait_sec, attempt, max_attempts)
-                    await asyncio.sleep(wait_sec)
-                    continue
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    last_error = f"http_{resp.status_code}"
+                    if attempt < max_attempts:
+                        wait_sec = _parse_retry_after(
+                            resp.headers.get("Retry-After"),
+                            min(1.5 * attempt, 5.0),
+                        )
+                        logger.warning(
+                            "[PDF] %s HTTP %d transient failure. Retrying after %.1fs (attempt %d/%d)",
+                            url, resp.status_code, wait_sec, attempt, max_attempts,
+                        )
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    break
+
+                if resp.status_code >= 400:
+                    last_error = f"http_{resp.status_code}"
+                    logger.warning("[PDF] %s HTTP %d failure", url, resp.status_code)
+                    break
 
                 content = resp.content
                 if len(content) > MAX_PDF_SIZE_BYTES:
+                    last_error = "exceeds_size_limit"
                     logger.warning("[PDF] Exceeds size limit (%d bytes > %d limit): %s", len(content), MAX_PDF_SIZE_BYTES, url)
-                    return None
+                    break
 
-                if len(content) < 100 or not content.startswith(b"%PDF"):
+                if not _is_valid_pdf_bytes(content):
+                    last_error = "invalid_pdf_header"
                     logger.warning("[PDF] Response is not valid PDF (missing %%PDF header or < 100 bytes) for %s", url)
-                    return None
+                    break
 
-                cached.write_bytes(content)
+                doc_hash = hashlib.sha256(content).hexdigest()
+                try:
+                    cached_path.write_bytes(content)
+                    if canonical_id:
+                        _blob_cache_path(doc_hash).write_bytes(content)
+                        _canonical_meta_path(canonical_id).write_text(
+                            json.dumps({"document_hash": doc_hash, "url": url, "http_status": resp.status_code}),
+                            encoding="utf-8",
+                        )
+                except Exception:
+                    pass
+
                 logger.info("[PDF] Downloaded and cached %d bytes: %s", len(content), url)
-                return content
-        except Exception as exc:
+                return {
+                    "bytes": content,
+                    "http_status": resp.status_code,
+                    "error_code": None,
+                    "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                    "cached": False,
+                    "document_hash": doc_hash,
+                    "bytes_count": len(content),
+                }
+        except httpx.TimeoutException as exc:
+            last_error = "timeout"
             if attempt < max_attempts:
-                logger.warning("[PDF] Download attempt %d failed for %s (%s), retrying...", attempt, url, exc)
-                await asyncio.sleep(2.0 * attempt)
+                logger.warning("[PDF] Timeout attempt %d/%d for %s (%s)", attempt, max_attempts, url, exc)
+                await asyncio.sleep(min(1.0 * attempt, 3.0))
+                continue
+            logger.warning("[PDF] Download timed out for %s: %s", url, exc)
+        except Exception as exc:
+            last_error = "request_error"
+            if attempt < max_attempts:
+                logger.warning("[PDF] Download attempt %d/%d failed for %s (%s), retrying...", attempt, max_attempts, url, exc)
+                await asyncio.sleep(min(1.0 * attempt, 3.0))
                 continue
             logger.warning("[PDF] Download failed for %s: %s", url, exc)
-            return None
 
-    return None
+    return {
+        "bytes": None,
+        "http_status": last_status,
+        "error_code": last_error,
+        "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+        "cached": False,
+        "document_hash": "",
+        "bytes_count": 0,
+    }
+
+
+async def _download_pdf(url: str) -> Optional[bytes]:
+    """Download a PDF with local cache and bounded retries; returns bytes or None."""
+    result = await _download_pdf_with_meta(url)
+    return result["bytes"]
 
 
 def _split_into_sentences(text: str) -> list[str]:
-    """Split text into sentences using punctuation boundaries."""
-    raw = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", text.replace("\n", " ").strip())
-    sentences = [s.strip() for s in raw if len(s.strip()) > 15]
-    return sentences
+    """Split text into clean sentences using abbreviation-aware shared splitter."""
+    cleaned = re.sub(r"\s+", " ", text.replace("\n", " ")).strip()
+    sentences = _shared_split_into_sentences(cleaned)
+    filtered = [s.strip() for s in sentences if len(s.strip()) > 15]
+    if filtered:
+        return filtered
+    return [s.strip() for s in sentences if len(s.strip()) >= 8]
 
 
 # ── Section heading patterns (RL-008: section-aware chunking) ─────────────────
@@ -166,42 +367,106 @@ def _chunk_paragraph(para: str, window: int = 3, step: int = 2) -> list[str]:
     return chunks
 
 
-def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[PaperPassage]:
-    """
-    Extract structured passages from PDF bytes using a hybrid chunking strategy:
+def _extract_raw_pages(pdf_bytes: bytes, max_doc_pages: int) -> tuple[list[str], int, list[str], Optional[str]]:
+    """Open PDF via PyMuPDF (fallback pypdf) and extract per-page text + diagnostics."""
+    warnings: list[str] = []
+    page_raw_texts: list[str] = []
 
-    **RL-007 (P2)**: Extraction now processes ALL pages up to MAX_PDF_PAGES
-      (default 100); the passage cap is applied AFTER extraction and is
-      evidence-ranked, so no relevant content is discarded before retrieval.
+    try:
+        import fitz  # PyMuPDF
 
-    **RL-008 (P2)**: Section-aware + paragraph-aware chunking:
-      1. Detect section headings and track current_section.
-      2. Split each page into paragraphs (double-newline / multi-space boundaries).
-      3. Chunk each paragraph into 3-sentence overlapping windows.
-      4. Each passage records page, section, and char_offset for evidence traceability.
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        if getattr(doc, "is_encrypted", False):
+            try:
+                if not doc.authenticate(""):
+                    return [], len(doc), ["encrypted_pdf"], "encrypted_pdf"
+            except Exception:
+                return [], len(doc), ["encrypted_pdf"], "encrypted_pdf"
+
+        raw_page_count = len(doc)
+        total_pages = min(raw_page_count, max_doc_pages) if max_doc_pages > 0 else raw_page_count
+        if total_pages == 0:
+            return [], 0, ["empty_pdf"], "empty_pdf"
+        for p_no in range(total_pages):
+            page_raw_texts.append((doc[p_no].get_text("text") or "").strip())
+
+        # Optional OCR fallback when enabled and text yield is near-zero
+        text_chars = sum(len(t) for t in page_raw_texts)
+        if getattr(settings, "ENABLE_PDF_OCR", False) and (text_chars < 40 or (total_pages >= 2 and text_chars < total_pages * 20)):
+            try:
+                import io
+                import pytesseract
+                from PIL import Image
+
+                ocr_pages: list[str] = []
+                for p_no in range(total_pages):
+                    pix = doc[p_no].get_pixmap(dpi=150)
+                    img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    ocr_pages.append((pytesseract.image_to_string(img) or "").strip())
+                if sum(len(t) for t in ocr_pages) > text_chars:
+                    page_raw_texts = ocr_pages
+                    warnings.append("ocr_applied")
+            except Exception:
+                warnings.append("ocr_unavailable")
+
+        return page_raw_texts, total_pages, warnings, None
+    except ImportError:
+        import io
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if getattr(reader, "is_encrypted", False):
+            return [], len(reader.pages), ["encrypted_pdf"], "encrypted_pdf"
+        raw_page_count = len(reader.pages)
+        total_pages = min(raw_page_count, max_doc_pages) if max_doc_pages > 0 else raw_page_count
+        if total_pages == 0:
+            return [], 0, ["empty_pdf"], "empty_pdf"
+        for p_no in range(total_pages):
+            page_raw_texts.append((reader.pages[p_no].extract_text() or "").strip())
+        return page_raw_texts, total_pages, warnings, None
+
+
+def _extract_passages_with_diagnostics(
+    paper_id: str,
+    pdf_bytes: bytes,
+    document_hash: str = "",
+) -> tuple[list[PaperPassage], dict[str, Any]]:
     """
+    Extract structured passages plus page count, character count, and warnings.
+    Detects encrypted, empty, corrupt, and scanned/image-only PDFs cleanly.
+    """
+    doc_hash = document_hash or hashlib.sha256(pdf_bytes).hexdigest() if pdf_bytes else ""
+    meta: dict[str, Any] = {
+        "page_count": 0,
+        "text_chars": 0,
+        "document_hash": doc_hash,
+        "warnings": [],
+        "error_code": None,
+    }
+
     try:
         max_doc_pages = getattr(settings, "MAX_PDF_PAGES", 100)
+        page_raw_texts, total_pages, warnings, raw_error = _extract_raw_pages(pdf_bytes, max_doc_pages)
+        meta["page_count"] = total_pages
+        meta["warnings"] = list(warnings)
+        if raw_error:
+            meta["error_code"] = raw_error
+            return [], meta
+
+        text_chars = sum(len(t) for t in page_raw_texts)
+        meta["text_chars"] = text_chars
+
+        if text_chars < 40 or (total_pages >= 2 and text_chars < total_pages * 20):
+            meta["warnings"].append("scanned_or_low_text_pdf")
+            meta["error_code"] = "scanned_pdf"
+            logger.warning(
+                "[PDF] Low/scanned text detected for %s (%d chars across %d pages); using abstract fallback",
+                paper_id, text_chars, total_pages,
+            )
+            return [], meta
+
         first_lines: list[str] = []
         last_lines: list[str] = []
-        page_raw_texts: list[str] = []
-
-        try:
-            import fitz  # PyMuPDF
-            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            total_pages = min(len(doc), max_doc_pages) if max_doc_pages > 0 else len(doc)
-            for p_no in range(total_pages):
-                raw_text = doc[p_no].get_text("text").strip()
-                page_raw_texts.append(raw_text)
-        except ImportError:
-            import io
-            from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(pdf_bytes))
-            total_pages = min(len(reader.pages), max_doc_pages) if max_doc_pages > 0 else len(reader.pages)
-            for p_no in range(total_pages):
-                raw_text = (reader.pages[p_no].extract_text() or "").strip()
-                page_raw_texts.append(raw_text)
-
         for raw_text in page_raw_texts:
             lines = [line.strip() for line in raw_text.split("\n") if line.strip()]
             if lines:
@@ -211,59 +476,49 @@ def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[Pa
 
         # Detect headers/footers: lines repeated on >30% of pages
         threshold = max(2, int(total_pages * 0.3))
-        bad_headers = {
-            line for line, cnt in Counter(first_lines).items() if cnt >= threshold
-        }
-        bad_footers = {
-            line for line, cnt in Counter(last_lines).items() if cnt >= threshold
-        }
+        bad_headers = {line for line, cnt in Counter(first_lines).items() if cnt >= threshold}
+        bad_footers = {line for line, cnt in Counter(last_lines).items() if cnt >= threshold}
 
         passages: list[PaperPassage] = []
         current_section = "Introduction"
         passage_seq = 1
         in_references = False
 
-        # ── 2. Per-page extraction ────────────────────────────────────────────
+        # Per-page extraction
         for page_num, raw_text in enumerate(page_raw_texts, start=1):
             if in_references:
                 break
 
             raw_lines = raw_text.split("\n")
-            # Accumulate cleaned lines, preserving blank lines (for paragraph splitting)
-            cleaned_parts: list[str] = []  # each element is a cleaned line or ""
+            cleaned_parts: list[str] = []
             prev_was_blank = False
 
             for line in raw_lines:
                 l_str = line.strip()
 
-                # Drop universal header/footer noise
                 if l_str in bad_headers or l_str in bad_footers:
                     continue
 
-                # Stop at References / Bibliography
                 if re.match(r"^(?:\d+\.?\s+)?(References|Bibliography)\b", l_str, re.IGNORECASE):
                     in_references = True
                     break
 
-                # Detect and record section headings — emit as section boundary
                 if l_str and _is_section_heading(l_str):
                     m = _SECTION_RE.match(l_str)
                     if m:
                         current_section = m.group(1).title()
-                    # Treat as paragraph boundary
                     if cleaned_parts and cleaned_parts[-1] != "":
-                        cleaned_parts.append("")  # blank separator
+                        cleaned_parts.append("")
                     prev_was_blank = True
                     continue
 
                 if not l_str:
-                    # Preserve blank lines as paragraph boundaries (avoid duplicate blanks)
                     if not prev_was_blank and cleaned_parts:
                         cleaned_parts.append("")
                     prev_was_blank = True
                     continue
 
-                # Repair hyphenated line breaks (e.g. "encod-" + "er" → "encoder")
+                # Repair hyphenated line breaks ("encod-" + "er" -> "encoder")
                 if (
                     cleaned_parts
                     and cleaned_parts[-1]
@@ -279,18 +534,21 @@ def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[Pa
             if not cleaned_parts:
                 continue
 
-            # ── 3. Reconstruct text preserving paragraph boundaries (double-newline) ──
             reconstructed = "\n".join(cleaned_parts)
-            # Clean inline hyphenated breaks ("en- coder" → "encoder")
             reconstructed = re.sub(r"\b([a-zA-Z]{2,})-\s+([a-z]{2,})\b", r"\1\2", reconstructed)
+            flat_page_text = re.sub(r"\s+", " ", reconstructed).strip()
 
-            # ── 4. Hybrid chunking: paragraph → sentence-window ───────────────
             paragraphs = _split_into_paragraphs(reconstructed)
-
-            char_offset = 0  # track char position within page for evidence traceability
+            char_cursor = 0
             for para in paragraphs:
                 chunks = _chunk_paragraph(para, window=3, step=2)
                 for chunk in chunks:
+                    anchor_snippet = chunk[:48]
+                    pos = flat_page_text.find(anchor_snippet, char_cursor)
+                    if pos < 0:
+                        pos = char_cursor
+                    c_start = pos
+                    c_end = min(len(flat_page_text), pos + len(chunk))
                     passages.append(
                         PaperPassage(
                             id=f"{paper_id}-p{passage_seq}",
@@ -300,15 +558,15 @@ def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[Pa
                             text=chunk,
                             embedding_idx=passage_seq - 1,
                             source_kind="pdf",
+                            char_start=c_start,
+                            char_end=c_end,
+                            document_hash=doc_hash,
+                            extraction_warnings=list(meta["warnings"]),
                         )
                     )
                     passage_seq += 1
-                char_offset += len(para) + 2  # approximate offset (2 for \n\n)
+                    char_cursor = max(char_cursor, c_start)
 
-        # ── 5. Post-extraction passage cap (RL-007: applied AFTER full extraction) ──
-        # This is a memory/latency guard for constrained environments (2.7 GB RAM).
-        # Passages are ranked by informational density before capping so that
-        # high-value evidence from later sections is not lost.
         max_passages = getattr(settings, "MAX_PASSAGES_PER_PAPER", 25)
         if max_passages > 0 and len(passages) > max_passages:
             _info_re = re.compile(
@@ -320,22 +578,20 @@ def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[Pa
 
             def _passage_value(p: PaperPassage) -> float:
                 sec = (p.section or "").lower()
-                sec_weight = (
-                    2.0
-                    if any(k in sec for k in _BODY_SECTION_KEYWORDS)
-                    else 1.0
-                )
+                sec_weight = 2.0 if any(k in sec for k in _BODY_SECTION_KEYWORDS) else 1.0
                 kw_count = len(_info_re.findall(p.text))
-                # Prefer earlier pages for context, but don't completely discard later sections
                 page_decay = math.sqrt(max(1, p.page))
                 return sec_weight * (kw_count + 1.0) / page_decay
 
             passages.sort(key=_passage_value, reverse=True)
             passages = passages[:max_passages]
-            # Restore original page/sequence order so vector indices stay stable
             passages.sort(key=lambda p: (p.page, p.id))
             for idx, p in enumerate(passages):
                 p.embedding_idx = idx
+
+        if not passages:
+            meta["warnings"].append("no_passages_extracted")
+            meta["error_code"] = meta["error_code"] or "parse_empty"
 
         logger.info(
             "[PDF] Extracted %d passages from %d pages (cap=%d) for paper %s",
@@ -344,28 +600,39 @@ def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[Pa
             max_passages if max_passages > 0 else -1,
             paper_id,
         )
-        return passages
+        return passages, meta
 
     except Exception as exc:
         logger.warning("[PDF] PyMuPDF parsing failed for %s: %s", paper_id, exc)
-        return []
+        meta["warnings"].append("corrupt_or_unparseable_pdf")
+        meta["error_code"] = "corrupt_pdf"
+        return [], meta
+
+
+def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[PaperPassage]:
+    """Extract structured passages from PDF bytes (backward-compatible signature)."""
+    passages, _ = _extract_passages_with_diagnostics(paper_id, pdf_bytes)
+    return passages
 
 
 def create_abstract_fallback_passage(paper: Paper) -> list[PaperPassage]:
-    """Creates a fallback passage from paper abstract when PDF cannot be retrieved."""
+    """Creates an abstract-only fallback passage when PDF cannot be retrieved (no fabricated page)."""
     abstract = (paper.abstract or "").strip()
     if not abstract:
         abstract = f"{paper.title}. Published by {', '.join(paper.authors[:3])} in {paper.publicationYear}."
 
     return [
         PaperPassage(
-            id=f"{paper.id}-p1",
+            id=f"{paper.id}-abs",
             paper_id=paper.id,
-            page=1,
+            page=0,
             section="Abstract",
             text=abstract,
             embedding_idx=0,
             source_kind="abstract",
+            char_start=0,
+            char_end=len(abstract),
+            document_hash=getattr(paper, "document_hash", None),
         )
     ]
 
@@ -389,14 +656,23 @@ async def resolve_paper_pdf_urls(paper: Paper) -> list[str]:
     """
     candidates: list[str] = []
 
-    # 1. paper.pdfUrl
-    if paper.pdfUrl and isinstance(paper.pdfUrl, str) and paper.pdfUrl.startswith("http"):
+    # 1. paper.pdfUrl + merged provider_urls
+    if paper.pdfUrl and isinstance(paper.pdfUrl, str) and paper.pdfUrl.startswith(("http://", "https://")):
         candidates.append(paper.pdfUrl.strip())
+    for p_url in (getattr(paper, "provider_urls", None) or []):
+        if isinstance(p_url, str) and p_url.startswith(("http://", "https://")):
+            clean_u = p_url.strip()
+            if clean_u.lower().endswith(".pdf") or "/pdf/" in clean_u.lower():
+                if clean_u not in candidates:
+                    candidates.append(clean_u)
 
     # 2. arXiv ID resolution cascade
     arxiv_id = None
+    explicit_arxiv = getattr(paper, "arxiv_id", None)
     doi_val = (getattr(paper, "doi", "") or "").lower()
-    if "10.48550/arxiv." in doi_val:
+    if explicit_arxiv and isinstance(explicit_arxiv, str):
+        arxiv_id = re.sub(r"v\d+$", "", explicit_arxiv.strip())
+    elif "10.48550/arxiv." in doi_val:
         raw = doi_val.split("10.48550/arxiv.")[-1].strip()
         arxiv_id = re.sub(r"v\d+$", "", raw)
     elif (getattr(paper, "id", "") or "").startswith("arxiv-"):
@@ -410,8 +686,11 @@ async def resolve_paper_pdf_urls(paper: Paper) -> list[str]:
             if arxiv_url not in candidates:
                 candidates.append(arxiv_url)
         oa_url = getattr(paper, "openAccessPdfUrl", None) or getattr(paper, "oa_url", None)
-        if oa_url and isinstance(oa_url, str) and oa_url.startswith("http") and oa_url.strip() not in candidates:
+        if oa_url and isinstance(oa_url, str) and oa_url.startswith(("http://", "https://")) and oa_url.strip() not in candidates:
             candidates.append(oa_url.strip())
+        return candidates
+
+    if offline_evaluation.get():
         return candidates
 
     # Cascade Step 2: Look up through S2 paper detail endpoint (externalIds)
@@ -524,84 +803,274 @@ async def resolve_paper_pdf_urls(paper: Paper) -> list[str]:
     return candidates
 
 
-async def extract_paper_passages(paper: Paper) -> list[PaperPassage]:
-    """
-    Downloads and extracts passages for a single paper with PyMuPDF.
-    Attempts all resolved PDF URLs in priority order before falling back to abstract.
-    Guarantees that a paper ALWAYS has at least 1 passage.
-    """
-    pdf_urls = await resolve_paper_pdf_urls(paper)
-    trials: list[str] = []
-    for url in pdf_urls:
-        try:
-            pdf_bytes = await _download_pdf(url)
-            if pdf_bytes:
-                passages = _extract_passages_from_pdf_bytes(paper.id, pdf_bytes)
-                if passages:
-                    paper.passages = passages
-                    paper.passages_json = json.dumps([p.model_dump() for p in passages])
-                    paper.pdfUrl = url
-                    paper.is_abstract_only = False
-                    paper.pdf_status = "AVAILABLE"
-                    paper.evidence_status = "AVAILABLE"
-                    logger.info("[PDF] Extracted %d passages from '%s' via %s", len(passages), paper.title[:50], url)
-                    return passages
-                else:
-                    trials.append(f"{url} -> parsed 0 passages")
-            else:
-                trials.append(f"{url} -> download returned None (size/content)")
-        except Exception as exc:
-            trials.append(f"{url} -> error: {exc}")
-            logger.debug("[PDF] Failed downloading %s: %s", url, exc)
-
-    # Fallback to abstract if all PDF attempts fail
+def _finalize_abstract_paper(
+    paper: Paper,
+    attempted_urls: list[str],
+    *,
+    pdf_status: str = "FAILED",
+    error_code: Optional[str] = None,
+    http_status: Optional[int] = None,
+    bytes_count: int = 0,
+    page_count: int = 0,
+    text_chars: int = 0,
+    document_hash: str = "",
+    elapsed_ms: int = 0,
+    cached: bool = False,
+    warnings: Optional[list[str]] = None,
+) -> tuple[list[PaperPassage], AcquisitionRecord]:
     passages = create_abstract_fallback_passage(paper)
     paper.passages = passages
     paper.passages_json = json.dumps([p.model_dump() for p in passages])
     paper.is_abstract_only = True
-    paper.pdf_status = "FAILED"
+    paper.pdf_status = pdf_status
     paper.evidence_status = "ABSTRACT_ONLY"
-    is_anchor = getattr(paper, "is_anchor", False)
-    if is_anchor:
+    paper.evidence_source = "abstract_only"
+    canon_id = getattr(paper, "canonical_id", None) or paper.id
+    paper.canonical_id = canon_id
+    record = AcquisitionRecord(
+        paper_id=canon_id,
+        doi=paper.doi or "",
+        version=getattr(paper, "version", None) or "",
+        provider=paper.source or "",
+        attempted_urls=list(attempted_urls),
+        status="abstract_only",
+        error_code=error_code,
+        http_status=http_status,
+        bytes=bytes_count,
+        page_count=page_count,
+        text_chars=text_chars,
+        document_hash=document_hash,
+        evidence_source="abstract_only",
+        elapsed_ms=elapsed_ms,
+        cached=cached,
+        extraction_warnings=list(warnings or []),
+    )
+    return passages, record
+
+
+async def extract_paper_passages_with_record(paper: Paper) -> tuple[list[PaperPassage], AcquisitionRecord]:
+    """Download and extract passages for a paper, returning (passages, AcquisitionRecord)."""
+    t0 = time.perf_counter()
+    canon_id = getattr(paper, "canonical_id", None) or paper.id
+    paper.canonical_id = canon_id
+
+    pdf_urls = await resolve_paper_pdf_urls(paper)
+    attempted_urls: list[str] = []
+    last_http_status: Optional[int] = None
+    last_error_code: Optional[str] = "no_pdf_url" if not pdf_urls else "download_failed"
+    last_bytes = 0
+    last_pages = 0
+    last_chars = 0
+    last_hash = ""
+    last_cached = False
+    all_warnings: list[str] = []
+    trials: list[str] = []
+
+    for url in pdf_urls:
+        attempted_urls.append(url)
+        try:
+            dl = await _download_pdf_with_meta(url, canonical_id=canon_id)
+            last_http_status = dl.get("http_status") or last_http_status
+            last_bytes = dl.get("bytes_count", 0) or last_bytes
+            last_cached = bool(dl.get("cached", False))
+
+            pdf_bytes = dl.get("bytes")
+            if not pdf_bytes:
+                last_error_code = dl.get("error_code") or "download_failed"
+                trials.append(f"{url} -> {last_error_code}")
+                continue
+
+            doc_hash = dl.get("document_hash") or hashlib.sha256(pdf_bytes).hexdigest()
+            last_hash = doc_hash
+            passages, parse_meta = _extract_passages_with_diagnostics(paper.id, pdf_bytes, document_hash=doc_hash)
+            last_pages = parse_meta.get("page_count", 0)
+            last_chars = parse_meta.get("text_chars", 0)
+            all_warnings.extend(parse_meta.get("warnings") or [])
+
+            if passages:
+                paper.passages = passages
+                paper.passages_json = json.dumps([p.model_dump() for p in passages])
+                paper.pdfUrl = url
+                paper.document_hash = doc_hash
+                paper.is_abstract_only = False
+                paper.pdf_status = "AVAILABLE"
+                paper.evidence_status = "AVAILABLE"
+                paper.evidence_source = "full_text"
+                elapsed = int((time.perf_counter() - t0) * 1000)
+                record = AcquisitionRecord(
+                    paper_id=canon_id,
+                    doi=paper.doi or "",
+                    version=getattr(paper, "version", None) or "",
+                    provider=paper.source or "",
+                    attempted_urls=attempted_urls,
+                    status="full_text",
+                    error_code=None,
+                    http_status=dl.get("http_status"),
+                    bytes=len(pdf_bytes),
+                    page_count=last_pages,
+                    text_chars=last_chars,
+                    document_hash=doc_hash,
+                    evidence_source="full_text",
+                    elapsed_ms=elapsed,
+                    cached=bool(dl.get("cached", False)),
+                    extraction_warnings=list(dict.fromkeys(all_warnings)),
+                )
+                logger.info(
+                    "[PDF] Extracted %d passages (%d pages, %d chars) from '%s' via %s",
+                    len(passages), last_pages, last_chars, paper.title[:50], url,
+                )
+                return passages, record
+
+            last_error_code = parse_meta.get("error_code") or "parse_empty"
+            trials.append(f"{url} -> parsed 0 passages ({last_error_code})")
+        except Exception as exc:
+            last_error_code = "extraction_exception"
+            trials.append(f"{url} -> error: {exc}")
+            logger.debug("[PDF] Failed downloading %s: %s", url, exc)
+
+    elapsed = int((time.perf_counter() - t0) * 1000)
+    passages, record = _finalize_abstract_paper(
+        paper,
+        attempted_urls,
+        pdf_status="FAILED",
+        error_code=last_error_code,
+        http_status=last_http_status,
+        bytes_count=last_bytes,
+        page_count=last_pages,
+        text_chars=last_chars,
+        document_hash=last_hash,
+        elapsed_ms=elapsed,
+        cached=last_cached,
+        warnings=list(dict.fromkeys(all_warnings)),
+    )
+    if getattr(paper, "is_anchor", False):
         logger.warning(
-            "[Anchor-PDF] Using abstract only fallback for anchor '%s' (warning: full PDF text unavailable). Tried: %s",
-            paper.title, trials if trials else "No PDF URLs found"
+            "[Anchor-PDF] Using abstract-only fallback for anchor '%s' (reason=%s). Tried: %s",
+            paper.title, last_error_code, trials if trials else "No PDF URLs found",
         )
     else:
-        logger.info("[PDF] Using abstract fallback (1 passage) for '%s'", paper.title[:50])
+        logger.info("[PDF] Using abstract fallback (reason=%s) for '%s'", last_error_code, paper.title[:50])
+    return passages, record
+
+
+async def extract_paper_passages(paper: Paper) -> list[PaperPassage]:
+    """Downloads and extracts passages for a single paper (returns passages list)."""
+    passages, _ = await extract_paper_passages_with_record(paper)
     return passages
+
+
+async def extract_passages_with_telemetry(
+    papers: list[Paper], max_workers: int = 6
+) -> tuple[list[Paper], list[AcquisitionRecord]]:
+    """
+    Extract passages concurrently across candidate papers and emit AcquisitionRecord per paper.
+    Downloads full-text PDFs for up to MAX_FULL_PDF_PAPERS (default 12) plus anchor/objective papers.
+    """
+    configured_workers = int(getattr(settings, "MAX_CONCURRENT_REQUESTS", 6))
+    sem = asyncio.Semaphore(max(1, min(max_workers, configured_workers)))
+    full_pdf_limit = max(1, int(getattr(settings, "MAX_FULL_PDF_PAPERS", 12)))
+    records_by_idx: dict[int, AcquisitionRecord] = {}
+
+    async def _worker(idx: int, p: Paper) -> Paper:
+        must_attempt = idx < full_pdf_limit or getattr(p, "is_anchor", False)
+        if not must_attempt:
+            _, rec = _finalize_abstract_paper(
+                p,
+                [],
+                pdf_status="SKIPPED_OVERFLOW",
+                error_code="overflow_limit",
+            )
+            records_by_idx[idx] = rec
+            return p
+        async with sem:
+            _, rec = await extract_paper_passages_with_record(p)
+            records_by_idx[idx] = rec
+            return p
+
+    await asyncio.gather(*[_worker(idx, p) for idx, p in enumerate(papers)], return_exceptions=True)
+
+    ordered_records: list[AcquisitionRecord] = []
+    for idx, p in enumerate(papers):
+        rec = records_by_idx.get(idx)
+        if rec is None:
+            canon_id = getattr(p, "canonical_id", None) or p.id
+            rec = AcquisitionRecord(
+                paper_id=canon_id,
+                doi=p.doi or "",
+                provider=p.source or "",
+                status="failed",
+                error_code="worker_exception",
+                evidence_source="none",
+            )
+        ordered_records.append(rec)
+
+    total_passages = sum(len(p.passages or []) for p in papers)
+    full_count = sum(1 for r in ordered_records if r.evidence_source == "full_text")
+    logger.info(
+        "[PDF] Batch extraction complete: %d passages (%d full_text, %d abstract_only) across %d papers",
+        total_passages, full_count, len(papers) - full_count, len(papers),
+    )
+    return papers, ordered_records
 
 
 async def extract_passages_for_all_papers(
     papers: list[Paper], max_workers: int = 6
 ) -> list[Paper]:
-    """
-    Extracts passages concurrently across candidate papers using a worker pool.
-    Downloads full-text PDFs for the top 12 highest-ranked papers (plus any anchor paper),
-    and uses fast abstract passages for overflow papers (13..24) to prevent CPU/network stalls.
-    """
-    sem = asyncio.Semaphore(max(4, max_workers))
-    full_pdf_limit = 4
+    """Extracts passages concurrently across candidate papers (backward-compatible return)."""
+    papers_out, _ = await extract_passages_with_telemetry(papers, max_workers=max_workers)
+    return papers_out
 
-    async def _worker(idx: int, p: Paper) -> Paper:
-        if idx >= full_pdf_limit and not getattr(p, "is_anchor", False):
-            passages = create_abstract_fallback_passage(p)
-            p.passages = passages
-            p.passages_json = json.dumps([ps.model_dump() for ps in passages])
-            p.is_abstract_only = True
-            p.pdf_status = "SKIPPED_OVERFLOW"
-            p.evidence_status = "ABSTRACT_ONLY"
-            return p
-        async with sem:
-            await extract_paper_passages(p)
-            return p
 
-    tasks = [_worker(idx, p) for idx, p in enumerate(papers)]
-    await asyncio.gather(*tasks, return_exceptions=True)
+def build_diagnostic_counters(
+    *,
+    discovered: int,
+    unique_papers: list[Paper],
+    relevant_papers: list[Paper],
+    acquisition_records: list[AcquisitionRecord],
+    evidence_bearing_ids: Optional[set[str]] = None,
+    cited_paper_ids: Optional[set[str]] = None,
+    provider_status: Optional[dict[str, str]] = None,
+    provider_errors: Optional[dict[str, list[str]]] = None,
+    by_objective: Optional[dict[str, dict[str, int]]] = None,
+) -> DiagnosticCounters:
+    """Build reconciled funnel telemetry using canonical deduplicated paper IDs."""
+    canon_unique = {getattr(p, "canonical_id", None) or p.id for p in unique_papers}
+    canon_relevant = {getattr(p, "canonical_id", None) or p.id for p in relevant_papers}
 
-    total_passages = sum(len(p.passages or []) for p in papers)
-    logger.info("[PDF] Batch extraction complete: %d total passages across %d papers", total_passages, len(papers))
-    return papers
+    attempted_ids = {r.paper_id for r in acquisition_records if r.attempted_urls}
+    pdf_downloaded_ids = {
+        r.paper_id for r in acquisition_records
+        if r.bytes > 0 or r.status == "full_text"
+    }
+    parse_successful_ids = {r.paper_id for r in acquisition_records if r.status == "full_text"}
+    full_text_ids = {r.paper_id for r in acquisition_records if r.evidence_source == "full_text"}
+    abstract_only_ids = {
+        r.paper_id for r in acquisition_records
+        if r.evidence_source == "abstract_only"
+    } - full_text_ids
+    failed_ids = {r.paper_id for r in acquisition_records if r.evidence_source == "none"}
+
+    # Ensure unique count >= relevant and attempted consistent with records
+    unique_count = len(canon_unique)
+    relevant_count = min(unique_count, len(canon_relevant)) if unique_count else len(canon_relevant)
+
+    return DiagnosticCounters(
+        discovered=max(discovered, unique_count),
+        unique=unique_count,
+        relevant=relevant_count,
+        attempted=len(attempted_ids),
+        pdf_downloaded=len(pdf_downloaded_ids),
+        parse_successful=len(parse_successful_ids),
+        full_text_indexed=len(full_text_ids),
+        abstract_only_indexed=len(abstract_only_ids),
+        failed=len(failed_ids),
+        evidence_bearing=len(evidence_bearing_ids or set()),
+        final_cited=len(cited_paper_ids or set()),
+        by_objective=by_objective or {},
+        provider_errors=provider_errors or {},
+        provider_status=provider_status or {},
+        reconciled=True,
+    )
 
 
 extract_papers_batch = extract_passages_for_all_papers

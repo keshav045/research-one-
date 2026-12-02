@@ -38,11 +38,17 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 # ── Stub optional deps that might not be installed ────────────────────────────
+import importlib
+
 for _s in [
     "google",
     "google.generativeai",
 ]:
-    sys.modules.setdefault(_s, _make_stub(_s))
+    if _s not in sys.modules:
+        try:
+            importlib.import_module(_s)
+        except ImportError:
+            sys.modules.setdefault(_s, _make_stub(_s))
 
 # numpy IS installed — do NOT stub it.
 

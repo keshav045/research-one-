@@ -30,7 +30,6 @@ from backend.services.paper_retrieval import retrieve_papers
 from backend.services.ranker import rank_papers
 from backend.services.vector_store import VectorStore
 from backend.services.local_llm_service import synthesize_report
-from evaluation.harness import EvaluationHarness
 from evaluation.metric_registry import latency_percentiles
 
 logger = logging.getLogger("researchlens.eval.latency")
@@ -45,7 +44,7 @@ BENCHMARK_PROFILING_QUERIES = [
 ]
 
 
-def profile_subsystems(harness: EvaluationHarness) -> Dict[str, Any]:
+def profile_subsystems() -> Dict[str, Any]:
     """Profiles execution time across each ResearchLens pipeline stage."""
     planner_times = []
     retrieval_times = []
@@ -85,24 +84,23 @@ def profile_subsystems(harness: EvaluationHarness) -> Dict[str, Any]:
         plan = loop.run_until_complete(plan_queries(q))
         planner_times.append((time.perf_counter() - t0) * 1000.0)
 
-        # 2. Retrieval (quick top 5)
+        # 2. Quick retrieval using the planned queries
         t0 = time.perf_counter()
-        try:
-            papers = loop.run_until_complete(
-                retrieve_papers(
-                    question=q,
-                    depth=ResearchDepth.QUICK,
-                    sources=[ResearchSource.ARXIV],
-                    max_results_override=5
-                )
+        papers = loop.run_until_complete(
+            retrieve_papers(
+                question=q,
+                depth=ResearchDepth.QUICK,
+                sources=[ResearchSource.ARXIV, ResearchSource.SEMANTIC_SCHOLAR, ResearchSource.OPENALEX],
+                custom_queries=plan.get("queries"),
+                title_guesses=plan.get("expected_titles"),
+                question_type=plan.get("question_type"),
             )
-        except Exception:
-            papers = [sample_paper]
+        )
         retrieval_times.append((time.perf_counter() - t0) * 1000.0)
 
         # 3. Reranker
         t0 = time.perf_counter()
-        ranked = rank_papers(question=q, papers=papers, depth=ResearchDepth.QUICK)
+        rank_papers(question=q, papers=papers, depth=ResearchDepth.QUICK)
         rerank_times.append((time.perf_counter() - t0) * 1000.0)
 
         # 4. Vector Store
@@ -119,7 +117,7 @@ def profile_subsystems(harness: EvaluationHarness) -> Dict[str, Any]:
         cit = Citation(
             id="c1",
             badgeNumber=1,
-            claim="Attention is all you need.",
+            claim=sample_paper.passages[0].text,
             status=CitationStatus.VERIFIED,
             paperId=sample_paper.id,
             paperTitle=sample_paper.title,
@@ -131,7 +129,7 @@ def profile_subsystems(harness: EvaluationHarness) -> Dict[str, Any]:
         )
         _ = synthesize_report_sync(
             question=q,
-            papers=ranked[:2] if ranked else [sample_paper],
+            papers=[sample_paper],
             citations=[cit],
             depth=ResearchDepth.QUICK
         )
@@ -155,11 +153,8 @@ def profile_subsystems(harness: EvaluationHarness) -> Dict[str, Any]:
 
 def run_latency_eval() -> Dict[str, Any]:
     """Runs latency profiling benchmark."""
-    harness = EvaluationHarness()
-    harness.setup()
-
     print("\n[eval_latency] Profiling subsystem latency distributions across stages...")
-    profile = profile_subsystems(harness)
+    profile = profile_subsystems()
 
     print("\n" + "="*70)
     print(" RESEARCHLENS LATENCY & PERFORMANCE PROFILE")
