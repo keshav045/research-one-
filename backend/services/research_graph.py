@@ -48,7 +48,7 @@ from ..models.schemas import (
     StageStat,
 )
 from ..security import validate_research_query
-from .evidence import extract_and_verify_evidence, extract_and_verify_evidence_with_records
+from .evidence import DIMENSION_LABELS, extract_and_verify_evidence, extract_and_verify_evidence_with_records
 _default_extract_and_verify_evidence = extract_and_verify_evidence
 from .local_llm_service import _call_llm, synthesize_report
 from .report_validator import audit_final_report, freeze_audited_report, repair_final_report
@@ -148,6 +148,8 @@ class ResearchState(TypedDict, total=False):
     retries: int
     max_retries: int
     retry_history: List[Dict[str, Any]]
+    local_evidence_retry_done: bool
+    focus_dimensions: Dict[str, List[str]]
 
     # v2 Run Identity, Budgets, Repairs & Telemetry
     run_id: str
@@ -326,6 +328,8 @@ def preflight_node(state: ResearchState) -> Dict[str, Any]:
         "repair_count": 0,
         "max_repairs": int(getattr(settings, "MAX_REPAIRS", 2)),
         "retry_history": [],
+        "local_evidence_retry_done": False,
+        "run_budget": {"started": time.time()},
         "debug_info": debug_info,
     }
 
@@ -410,7 +414,7 @@ async def retrieve_node(state: ResearchState) -> Dict[str, Any]:
         sources=sources,
         api_key_s2=settings.SEMANTIC_SCHOLAR_API_KEY,
         custom_queries=sub_queries,
-        title_guesses=expected_titles,
+        title_guesses=expected_titles if retry_count == 0 else [],
         question_type=intent,
     )
 
@@ -511,6 +515,19 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         anchor_paper=anchor_paper,
         objectives=objectives,
     )
+    previous_evidence_papers = {e.paper_id for e in state.get("evidence_records") or []}
+    if previous_evidence_papers:
+        previous = {
+            p.canonical_id or p.id: p for p in state.get("ranked_papers") or []
+            if (p.canonical_id or p.id) in previous_evidence_papers
+        }
+        ranked = {p.canonical_id or p.id: p for p in ranked_papers}
+        for key in previous:
+            previous[key] = ranked.get(key, previous[key])
+        ranked_papers = [*previous.values(), *(paper for key, paper in ranked.items() if key not in previous)]
+        ranked_papers = [p.model_copy(deep=True) for p in ranked_papers[:settings.DEPTH_COUNTS.get(depth.value, 12)]]
+        for index, paper in enumerate(ranked_papers, 1):
+            paper.id = f"paper-{index}"
 
     if anchor_paper:
         matched_p = next(
@@ -522,6 +539,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         anchor_paper.is_anchor = True
         if matched_p:
             matched_p.is_anchor = True
+            anchor_paper = matched_p
 
     anchor_by_objective: Dict[str, Optional[Paper]] = {}
     obj_cov_hints: Dict[str, Any] = {}
@@ -681,6 +699,8 @@ async def verify_claims_node(state: ResearchState) -> Dict[str, Any]:
             anchor_paper_id=anchor_id,
             objectives=objectives,
             anchor_by_objective=anchor_by_objective,
+            focus_dimensions=state.get("focus_dimensions"),
+            prior_evidence=state.get("evidence_records"),
         )
 
     verified = [c for c in citations if c.status in (CitationStatus.VERIFIED, CitationStatus.PARTIALLY_SUPPORTED)]
@@ -696,17 +716,25 @@ async def verify_claims_node(state: ResearchState) -> Dict[str, Any]:
     debug_info["candidate_claims"] = len(claims) + len(rejected_claims)
     debug_info["verified_claims"] = verified_count
     debug_info["partial_claims"] = partial_count
-    debug_info["rejected_claims"] = rejected_claims
+    debug_info["rejected_claims"] = rejected_claims[:60]
     debug_info["evidence_filter_removals"] = removal_counts
     debug_info["coverage_by_objective"] = {k: v.model_dump() for k, v in coverage_by_objective.items()}
+    debug_info["evidence_passes"] = [*(debug_info.get("evidence_passes") or []), {
+        "retry": state.get("retries", 0),
+        "reused_index": state.get("focus_dimensions") is not None,
+        "focused_dimensions": state.get("focus_dimensions"),
+        "coverage": debug_info["coverage_by_objective"],
+    }]
     debug_info["missing_objectives"] = missing_objectives
 
     evidence_bearing = {c.paperId for c in citations if c.status == CitationStatus.VERIFIED}
     debug_info["evidence_bearing_papers"] = len(evidence_bearing)
 
     stage_stats = list(state.get("stage_stats") or [])
+    attempt = int(state.get("retries", 0))
+    stage_name = f"evidence_verification_retry_{attempt}" if attempt else "evidence_verification"
     stage_stats.append({
-        "name": "evidence_verification",
+        "name": f"{stage_name}_existing_index" if state.get("focus_dimensions") is not None else stage_name,
         "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
         "duration_ms": int((time.time() - t0) * 1000),
         "in_count": state.get("passages_total", 0),
@@ -740,7 +768,7 @@ async def rewrite_query_node(state: ResearchState) -> Dict[str, Any]:
     rejected = state.get("rejected", [])
     intent = state.get("intent", "literature_review")
     current_retries = state.get("retries", state.get("retry_count", 0))
-    missing_oids = set(state.get("missing_objectives") or [])
+    missing_oids = set(objectives_without_required_evidence(state))
     all_objectives = state.get("objectives") or []
     missing_objs = [
         o if isinstance(o, dict) else o.model_dump()
@@ -757,13 +785,42 @@ async def rewrite_query_node(state: ResearchState) -> Dict[str, Any]:
         state.get("max_retries", MAX_RETRIES),
     )
 
-    new_sub_queries = await rewrite_search_queries(
-        question=question,
-        previous_queries=prev_queries,
-        rejected_claims=rejected,
-        intent=intent,
-        missing_objectives=missing_objs or None,
-    )
+    previously_requested = list(dict.fromkeys([
+        *prev_queries,
+        *(q for retry in state.get("retry_history") or [] for q in retry.get("previous_queries", []) + retry.get("rewritten_queries", [])),
+    ]))
+    gaps = missing_evidence_dimensions(state)
+    if missing_objs and any(gaps.values()):
+        targeted_by_objective = []
+        for obj in missing_objs:
+            targeted = []
+            label = obj.get("label", "")
+            for dimension in gaps.get(obj["objective_id"], []):
+                focus = DIMENSION_LABELS.get(dimension, dimension.replace("_", " "))
+                targeted.append(f"{label} {focus}")
+                if obj.get("title_guesses"):
+                    targeted.append(f"{obj['title_guesses'][0].split(':')[0]} {focus} evaluation")
+            targeted_by_objective.append(targeted)
+        requested = {" ".join(q.casefold().split()) for q in previously_requested}
+        new_sub_queries = []
+        for i in range(max(map(len, targeted_by_objective), default=0)):
+            for queries in targeted_by_objective:
+                if i < len(queries):
+                    normalized = " ".join(queries[i].casefold().split())
+                    if normalized not in requested:
+                        new_sub_queries.append(queries[i])
+                        requested.add(normalized)
+            if len(new_sub_queries) >= 4:
+                break
+        new_sub_queries = new_sub_queries[:4]
+    else:
+        new_sub_queries = await rewrite_search_queries(
+            question=question,
+            previous_queries=previously_requested,
+            rejected_claims=rejected[:60],
+            intent=intent,
+            missing_objectives=missing_objs or None,
+        )
 
     retry_history = list(state.get("retry_history") or [])
     retry_history.append({
@@ -797,6 +854,13 @@ async def rewrite_query_node(state: ResearchState) -> Dict[str, Any]:
         "debug_info": debug_info,
         "stage_stats": stage_stats,
     }
+
+
+async def retry_existing_evidence_node(state: ResearchState) -> Dict[str, Any]:
+    """Search the existing index for missing dimensions before another provider round."""
+    focus = missing_evidence_dimensions(state)
+    update = await verify_claims_node({**state, "focus_dimensions": focus})
+    return {**update, "local_evidence_retry_done": True}
 
 
 @traceable(name="researchlens_write_report", run_type="chain")
@@ -1079,6 +1143,9 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
         if report.missing_objectives and status in ("completed", "completed_with_warnings"):
             status = "completed_with_warnings"
             status_reasons.append(f"Insufficient verified evidence for {', '.join(report.missing_objectives)}.")
+        if any(d.status != "supported" for cov in report.objective_coverage.values() for d in cov.dimensions.values()) and status == "completed":
+            status = "completed_with_warnings"
+            status_reasons.append("Some required evidence dimensions remain unresolved.")
 
     cited_ids = {
         getattr(p, "canonical_id", None) or p.id
@@ -1175,18 +1242,27 @@ def route_after_preflight(state: ResearchState) -> Literal["plan_query", "__end_
     return END
 
 
+def missing_evidence_dimensions(state: ResearchState) -> Dict[str, List[str]]:
+    gaps = {}
+    for oid, coverage in (state.get("coverage_by_objective") or {}).items():
+        dimensions = coverage.get("dimensions", {}) if isinstance(coverage, dict) else coverage.dimensions
+        missing = [name for name, dimension in dimensions.items()
+                   if (dimension.get("status") if isinstance(dimension, dict) else dimension.status) != "supported"]
+        if missing:
+            gaps[oid] = missing
+    return gaps
+
+
 def objectives_without_required_evidence(state: ResearchState) -> List[str]:
     """Identify any planned research objectives that still lack required verified evidence."""
     missing = list(state.get("missing_objectives") or [])
-    if missing:
-        return missing
     coverage = state.get("coverage_by_objective") or {}
     objectives = state.get("objectives") or []
-    uncovered: List[str] = []
+    uncovered = list(dict.fromkeys([*missing, *missing_evidence_dimensions(state)]))
     for obj in objectives:
         oid = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", None)
         req = obj.get("required_evidence_count", 1) if isinstance(obj, dict) else getattr(obj, "required_evidence_count", 1)
-        if not oid:
+        if not oid or oid in uncovered:
             continue
         cov = coverage.get(oid)
         if cov is None:
@@ -1198,7 +1274,7 @@ def objectives_without_required_evidence(state: ResearchState) -> List[str]:
     return uncovered
 
 
-def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite_query"]:
+def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite_query", "retry_existing_evidence"]:
     """
     Coverage-aware conditional edge after verify_claims:
     Retries if total verified claims are below minimum OR if a multi-objective query has
@@ -1210,16 +1286,26 @@ def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite
     retries = state.get("retries", state.get("retry_count", 0))
     max_retries = state.get("max_retries", MAX_RETRIES)
 
-    if retries >= max_retries:
-        return "write_report"
-
     has_enough_global = verified_count >= min_required
     objectives = state.get("objectives") or []
     missing_objs = objectives_without_required_evidence(state) if len(objectives) > 1 else []
 
     if has_enough_global and not missing_objs:
         return "write_report"
+    start = (state.get("run_budget") or {}).get("started")
+    if start is not None and time.time() - start >= settings.RUN_BUDGET_SECONDS:
+        return "write_report"
+    if state.get("vector_store") and missing_evidence_dimensions(state) and not state.get("local_evidence_retry_done"):
+        return "retry_existing_evidence"
+    telemetry = (state.get("debug_info") or {}).get("provider_telemetry") or {}
+    request_count = sum(int(value.get("requests", 0)) for value in telemetry.values() if isinstance(value, dict))
+    if retries >= max_retries or request_count >= settings.RUN_MAX_PROVIDER_REQUESTS:
+        return "write_report"
     return "rewrite_query"
+
+
+def route_after_rewrite(state: ResearchState) -> Literal["retrieve", "write_report"]:
+    return "retrieve" if state.get("sub_queries") else "write_report"
 
 
 # ─── Graph Builder ────────────────────────────────────────────────────────────
@@ -1234,6 +1320,7 @@ def build_research_graph() -> Any:
     workflow.add_node("retrieve", retrieve_node)
     workflow.add_node("rerank_fetch", rerank_fetch_node)
     workflow.add_node("verify_claims", verify_claims_node)
+    workflow.add_node("retry_existing_evidence", retry_existing_evidence_node)
     workflow.add_node("rewrite_query", rewrite_query_node)
     workflow.add_node("write_report", write_report_node)
     workflow.add_node("final_audit", final_audit_node)
@@ -1247,7 +1334,8 @@ def build_research_graph() -> Any:
     workflow.add_edge("retrieve", "rerank_fetch")
     workflow.add_edge("rerank_fetch", "verify_claims")
     workflow.add_conditional_edges("verify_claims", route_after_verify)
-    workflow.add_edge("rewrite_query", "retrieve")  # Coverage-aware retrieval retry loop
+    workflow.add_conditional_edges("retry_existing_evidence", route_after_verify)
+    workflow.add_conditional_edges("rewrite_query", route_after_rewrite)
     workflow.add_edge("write_report", "final_audit")
     workflow.add_conditional_edges("final_audit", route_after_audit)
     workflow.add_edge("repair_report", "final_audit")  # Re-audit after every bounded repair

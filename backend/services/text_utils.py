@@ -14,6 +14,22 @@ _SENTINEL = "\uE000"  # Private use unicode character
 BROKEN_ABBREVIATION = re.compile(
     r"\(\s*(?:e\.g|i\.e)\.?\s*(?=(?:\[\d+\]\s*)?[.!?]?\s*$)", re.IGNORECASE
 )
+_ATTRIBUTED_QUOTE = re.compile(
+    r'^The (?:study reports|authors report),\s+[“"](?P<quote>.*)[”"]'
+    r'(?=(?:\s*\(abstract-supported; full-text unverified\))?(?:\s*\[\d+\])*[.!?]?\s*$)',
+    re.DOTALL,
+)
+
+
+def literal_report_quote(text: str) -> str | None:
+    """Return a literal source quotation emitted by the report formatter."""
+    match = _ATTRIBUTED_QUOTE.match(text.strip())
+    return match["quote"] if match else None
+
+
+def without_literal_quote(text: str) -> str:
+    """Remove the quoted text when parsing the report's own citation markers."""
+    return _ATTRIBUTED_QUOTE.sub("", text.strip(), count=1)
 
 # Common academic & title abbreviations that end with a period
 _ABBREVIATIONS = (

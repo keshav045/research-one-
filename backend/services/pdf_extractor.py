@@ -329,12 +329,15 @@ def _split_into_sentences(text: str) -> list[str]:
 
 # ── Section heading patterns (RL-008: section-aware chunking) ─────────────────
 _SECTION_RE = re.compile(
-    r"^(?:\d+\.?\s+)?(Abstract|Introduction|Related Work|Background|Methodology|"
+    r"^(?P<number>\d+(?:\.\d+)*\.?\s+)?(?P<section>Abstract|Introduction|Related Work|Background|Methodology|"
     r"Method(?:ology)?|Model(?: Architecture)?|Training|Framework|System|Approach|"
-    r"Experiments?|Results?|Evaluation|Findings|Analysis|Discussion|Conclusion|Future Work|"
-    r"References|Bibliography|Appendix\s*\w*|Acknowledgements?|Acknowledgments?)\b",
+    r"Experimental (?:Setup|Results?)|Experiments?|(?:Main )?Results?(?: and Discussion)?|"
+    r"Evaluation|Findings|Analysis|Discussion|Conclusion|Future Work|"
+    r"References|Bibliography|Appendix(?:\s+[A-Z0-9]\b)?|Acknowledgements?|Acknowledgments?)\b"
+    r"(?P<tail>.*)$",
     re.IGNORECASE,
 )
+_SECTION_PROSE_RE = re.compile(r"\b(?:We|Our|This work|This paper|In this)\s+(?=[a-z])")
 
 # High-value body sections to prefer in the passage cap selection
 _BODY_SECTION_KEYWORDS = frozenset(
@@ -343,9 +346,22 @@ _BODY_SECTION_KEYWORDS = frozenset(
 )
 
 
-def _is_section_heading(line: str) -> bool:
-    """Return True if the line looks like a section heading (short + matches pattern)."""
-    return bool(_SECTION_RE.match(line)) and len(line) < 100
+def _section_heading(line: str) -> Optional[tuple[str, str]]:
+    """Identify a heading and preserve any body text on the same PDF line."""
+    match = _SECTION_RE.match(line)
+    if not match:
+        return None
+    section = match["section"].title()
+    tail = match["tail"].strip(" :")
+    if not tail:
+        return section, ""
+    if match["number"]:
+        prose = _SECTION_PROSE_RE.match(tail)
+        if prose:
+            return section, tail
+        if len(line) < 100 and not re.search(r"[.!?]$", line):
+            return section, ""
+    return None
 
 
 def _split_into_paragraphs(text: str) -> list[str]:
@@ -491,6 +507,7 @@ def _extract_passages_with_diagnostics(
 
             raw_lines = raw_text.split("\n")
             cleaned_parts: list[str] = []
+            sections = [(current_section, cleaned_parts)]
             prev_was_blank = False
 
             for line in raw_lines:
@@ -499,18 +516,17 @@ def _extract_passages_with_diagnostics(
                 if l_str in bad_headers or l_str in bad_footers:
                     continue
 
-                if re.match(r"^(?:\d+\.?\s+)?(References|Bibliography)\b", l_str, re.IGNORECASE):
-                    in_references = True
-                    break
-
-                if l_str and _is_section_heading(l_str):
-                    m = _SECTION_RE.match(l_str)
-                    if m:
-                        current_section = m.group(1).title()
-                    if cleaned_parts and cleaned_parts[-1] != "":
-                        cleaned_parts.append("")
+                heading = _section_heading(l_str)
+                if heading:
+                    current_section, l_str = heading
+                    if current_section in ("References", "Bibliography"):
+                        in_references = True
+                        break
+                    cleaned_parts = []
+                    sections.append((current_section, cleaned_parts))
                     prev_was_blank = True
-                    continue
+                    if not l_str:
+                        continue
 
                 if not l_str:
                     if not prev_was_blank and cleaned_parts:
@@ -531,20 +547,19 @@ def _extract_passages_with_diagnostics(
                     cleaned_parts.append(l_str)
                 prev_was_blank = False
 
-            if not cleaned_parts:
-                continue
-
-            reconstructed = "\n".join(cleaned_parts)
-            reconstructed = re.sub(r"\b([a-zA-Z]{2,})-\s+([a-z]{2,})\b", r"\1\2", reconstructed)
-            flat_page_text = re.sub(r"\s+", " ", reconstructed).strip()
-
-            paragraphs = _split_into_paragraphs(reconstructed)
-            char_cursor = 0
-            for para in paragraphs:
-                chunks = _chunk_paragraph(para, window=3, step=2)
+            text_by_section = [
+                (name, re.sub(r"\b([a-zA-Z]{2,})-\s+([a-z]{2,})\b", r"\1\2", "\n".join(lines)))
+                for name, lines in sections if lines
+            ]
+            flat_page_text = " ".join(" ".join(content.split()) for _, content in text_by_section)
+            section_offset = 0
+            for section, content in text_by_section:
+                char_cursor = section_offset
+                section_offset += len(" ".join(content.split())) + 1
+                chunks = [chunk for para in _split_into_paragraphs(content) for chunk in _chunk_paragraph(para)]
                 for chunk in chunks:
                     anchor_snippet = chunk[:48]
-                    pos = flat_page_text.find(anchor_snippet, char_cursor)
+                    pos = flat_page_text.find(anchor_snippet, char_cursor, section_offset)
                     if pos < 0:
                         pos = char_cursor
                     c_start = pos
@@ -554,7 +569,7 @@ def _extract_passages_with_diagnostics(
                             id=f"{paper_id}-p{passage_seq}",
                             paper_id=paper_id,
                             page=page_num,
-                            section=current_section,
+                            section=section,
                             text=chunk,
                             embedding_idx=passage_seq - 1,
                             source_kind="pdf",

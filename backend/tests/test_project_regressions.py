@@ -201,3 +201,174 @@ def test_comparison_retrieval_prioritizes_each_objective_within_paper_budget(mon
     ranked = rank_papers(question, papers, depth=ResearchDepth.QUICK, objectives=plan["objectives"])
     assert len(ranked) == settings.DEPTH_COUNTS["Quick"]
     assert any(paper.title.startswith("Toolformer") for paper in ranked)
+    assert plan["objectives"][2]["label"] == "Tool-augmented language models"
+
+
+def test_comparison_keeps_body_evidence_when_global_search_favors_one_paper(monkeypatch):
+    import numpy as np
+
+    from backend.models.schemas import EntailmentVerdict
+    from backend.services.evidence import extract_and_verify_evidence_with_records
+    from backend.services.pdf_extractor import _extract_passages_with_diagnostics
+    from backend.services.query_planner import fallback_query_planner
+    from backend.services.ranker import select_anchors_by_objective
+    from backend.services.vector_store import VectorStore
+
+    question = "Compare ReAct, chain-of-thought prompting, and tool-augmented language models."
+    objectives = fallback_query_planner(question)["objectives"]
+    evidence_texts = [
+        "ReAct alternates between reasoning and actions to incorporate observations during a task.",
+        "Chain-of-thought prompts include intermediate reasoning steps before the model produces an answer.",
+        "Toolformer learns when to invoke an external calculator and how to incorporate its output.",
+    ]
+    papers = []
+    for idx, (obj, claim) in enumerate(zip(objectives, evidence_texts), 1):
+        page = (
+            f"3.1 Experimental Setup We analyzed three standard configurations under the same task conditions.\n{claim}\n"
+            "4 Acknowledgments\nThe authors thank the reviewers for feedback on the experimental setup and manuscript."
+        )
+        monkeypatch.setattr("backend.services.pdf_extractor._extract_raw_pages", lambda *args: ([page], 1, [], None))
+        passages, _ = _extract_passages_with_diagnostics(f"paper-{idx}", b"fixture")
+        assert any(claim in p.text and p.section == "Experimental Setup" for p in passages)
+        assert all("3.1 Experimental Setup" not in p.text for p in passages)
+        papers.append(Paper(
+            id=f"paper-{idx}", title=obj["title_guesses"][0], authors=[], publicationYear=2023,
+            journalConference="", doi="", source="arXiv", abstract=claim, passages=passages,
+        ))
+
+    monkeypatch.setattr("backend.services.vector_store.embed_texts", lambda texts: np.ones((len(texts), 2), dtype=np.float32))
+    monkeypatch.setattr("backend.services.evidence.get_reranker", lambda: None)
+    store = VectorStore()
+    store.build(papers, question=question)
+    assert len(store.records) == 3
+    scoped_queries = []
+    nli_pairs = []
+
+    def search(query, top_k, paper_id=None, **kwargs):
+        scoped_queries.append(paper_id)
+        return [(record, 0.9) for record in store.records if record.paper_id == (paper_id or "paper-2")][:top_k]
+
+    def verify(pairs):
+        nli_pairs.extend(pairs)
+        return [(EntailmentVerdict.ENTAILS, 0.99, "sentence found in the source") for _ in pairs]
+
+    monkeypatch.setattr(store, "search_hybrid", search)
+    monkeypatch.setattr("backend.services.evidence._evaluate_batch_pairs", verify)
+    anchors, _ = select_anchors_by_objective(papers, objectives)
+    _, citations, _, _, records, coverage = extract_and_verify_evidence_with_records(
+        question, [obj["sub_question"] for obj in objectives], papers, store,
+        objectives=objectives, anchor_by_objective=anchors,
+    )
+    assert nli_pairs and all(premise == claim for premise, claim in nli_pairs)
+    assert set(scoped_queries) >= {paper.id for paper in papers}
+    assert {c.objective_id: c.paperId for c in citations} == {oid: paper.id for oid, paper in anchors.items()}
+    assert all(item.status == "COVERED" for item in coverage.values())
+    _, retry_citations, _, _, _, retry_coverage = extract_and_verify_evidence_with_records(
+        question, [obj["sub_question"] for obj in objectives], papers, store,
+        objectives=objectives, anchor_by_objective=anchors, focus_dimensions={"obj-2": ["failure_modes"]},
+        prior_evidence=records,
+    )
+    assert {c.objective_id for c in retry_citations} == {"obj-1", "obj-2", "obj-3"}
+    assert {(c.claim, c.evidence_id) for c in citations} <= {(c.claim, c.evidence_id) for c in retry_citations}
+    assert all(item.status == "COVERED" for item in retry_coverage.values())
+
+
+def test_method_comparison_prefers_benchmark_result_and_labels_ablation_as_setup():
+    from backend.services.local_llm_service import build_method_comparison
+
+    paper = Paper(
+        id="cot", title="Chain-of-Thought Prompting", authors=["Jason Wei"], publicationYear=2022,
+        journalConference="", doi="", source="arXiv", abstract="",
+    )
+    statements = [
+        "Chain-of-thought prompting improves reasoning performance across multiple tasks.",
+        "We test an alternative configuration where the reasoning trace is generated after the final answer.",
+        "The method reaches within 2% of the state of the art on AQuA and ASDiv.",
+    ]
+    citations = [Citation(
+        id=f"c{idx}", badgeNumber=1, claim=text, status=CitationStatus.VERIFIED,
+        paperId=paper.id, paperTitle=paper.title, authors="Jason Wei", year=2022,
+        page=4, passage=text, highlightSentence=text, objective_id="obj-1",
+    ) for idx, text in enumerate(statements, 1)]
+    rows = build_method_comparison([paper], citations, [], [{"objective_id": "obj-1", "label": "Chain-of-Thought"}], {paper.id: 1})
+    assert "within 2%" in rows[0].reported_result
+    assert "alternative configuration" in rows[0].experimental_conditions
+    assert rows[0].mechanism == "Not established"
+    assert rows[0].benchmark == "AQuA [1]; ASDiv [1]"
+
+
+def test_quote_only_support_requires_the_exact_attributed_quote_and_each_reference(monkeypatch):
+    from backend.models.schemas import EntailmentVerdict
+    from backend.services.nli_verifier import verify_answer_sentences
+
+    source = "We observe that the model's retrieval sometimes fails in the evaluation [17]."
+    paper = Paper(id="a", title="Evidence", authors=["Adams"], publicationYear=2023,
+                  journalConference="", doi="", source="arXiv", abstract="")
+    second = paper.model_copy(update={"id": "b", "title": "Unrelated bibliography entry"})
+    c1 = Citation(id="a", badgeNumber=1, claim=source, status=CitationStatus.VERIFIED, paperId=paper.id,
+                  paperTitle=paper.title, authors="Adams", year=2023, page=1, passage=source,
+                  highlightSentence=source, support_type="quote", evidence_id="ev-1")
+    other = "The model has access to a calculator as part of its design."
+    c2 = c1.model_copy(update={"id": "b", "paperId": second.id, "badgeNumber": 2, "evidence_id": "ev-2",
+                              "claim": other, "passage": other, "highlightSentence": other})
+    literal = f"The study reports, “{source}” [1]."
+    unsupported = "The model's retrieval never fails in the evaluation [1]."
+    monkeypatch.setattr("backend.services.nli_verifier._evaluate_batch_pairs", lambda pairs: [
+        (EntailmentVerdict.NEUTRAL, 0.90, "No semantic support") for _ in pairs
+    ])
+    verified, _, details, removed = verify_answer_sentences(f"{literal} {unsupported}", [c1, c2])
+    assert verified == literal and details[0]["support_type"] == "literal_quote"
+    assert removed[0]["sentence"] == unsupported
+    report = ResearchReport(executiveSummary=literal, methodology="", findings=[], conclusion="", references=[paper, second])
+    audit, _ = audit_final_report(report, [c1, c2])
+    assert audit.passed and audit.direct_quotes_count == 1 and audit.semantic_claims_count == 0
+    assert audit.citation_links_count == audit.supporting_citation_links_count == 1
+    report.executiveSummary = literal.replace("[1].", "[1] [2].")
+    audit, _ = audit_final_report(report, [c1, c2])
+    assert not audit.passed and audit.resolvable_citation_links_count == 2 and audit.supporting_citation_links_count == 1
+    report.executiveSummary = literal.replace("” [1].", "” and the method always succeeds [1].")
+    audit, _ = audit_final_report(report, [c1, c2])
+    assert not audit.passed and audit.direct_quotes_count == 0
+
+
+def test_numeric_audit_rejects_values_moved_between_benchmarks_and_metrics():
+    from backend.services.nli_verifier import check_numerical_assertion, extract_structured_evidence_fields
+
+    source = "The model gets 80% accuracy on GSM8K, while it gets 90% F1 on MMLU compared with baseline A."
+    assert check_numerical_assertion("The model gets 80% accuracy on GSM8K.", source)[0] == "passed"
+    for changed in (
+        "The model gets 90% accuracy on GSM8K.",
+        "The model gets 80% F1 on GSM8K.",
+        "The model gets 90% F1 on MMLU compared with baseline B.",
+    ):
+        assert check_numerical_assertion(changed, source)[0] == "failed"
+    values = extract_structured_evidence_fields("Figure 4 presents 80% accuracy on GSM8K.")
+    assert values["value"] == "80"
+    assert extract_structured_evidence_fields("See Table 2 for experimental results.")["value"] is None
+
+
+def test_incomplete_dimension_retries_existing_corpus_and_is_recomputed_after_audit():
+    from backend.models.schemas import DimensionCoverage, ObjectiveCoverage
+    from backend.services.report_validator import freeze_audited_report
+
+    coverage = ObjectiveCoverage(
+        objective_id="obj-1", label="First method", evidence_ids=["ev-1", "ev-2"], verified_claims_count=2,
+        dimensions={"mechanism": DimensionCoverage(status="supported", supporting_evidence_ids=["ev-1"]),
+                    "failure_modes": DimensionCoverage(status="partial", partial_evidence_ids=["ev-2"])},
+    )
+    state = {"objectives": [{"objective_id": "obj-1"}, {"objective_id": "obj-2"}],
+             "coverage_by_objective": {"obj-1": coverage}, "verified": [1, 2, 3], "vector_store": object(), "max_retries": 2}
+    assert research_graph.route_after_verify(state) == "retry_existing_evidence"
+    assert research_graph.route_after_verify({**state, "local_evidence_retry_done": True}) == "rewrite_query"
+    assert research_graph.route_after_verify({**state, "run_budget": {"started": 0}}) == "write_report"
+    assert research_graph.route_after_rewrite({"sub_queries": []}) == "write_report"
+
+    report = ResearchReport(executiveSummary="Research coverage is limited.", methodology="", findings=[], conclusion="",
+                            objective_coverage={"obj-1": coverage})
+    audit = AuditResult(published_evidence_ids=["ev-1"], integrity_display="1/1 (100.0%)",
+                        supported_claims_count=1, audited_claims_count=1)
+    freeze_audited_report(report, audit)
+    row = report.objective_coverage["obj-1"]
+    assert row.published_claims_count == 1 and row.dimensions["failure_modes"].status == "missing"
+    assert "0 of 1 required objectives" in report.research_coverage and "1 of 2 required dimensions" in report.research_coverage
+    assert report.audit_snapshot.integrity_display == report.integrity_display

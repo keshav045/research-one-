@@ -196,12 +196,13 @@ def _detect_objective_overlap(label_a: str, label_b: str) -> str:
 
 def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_type: str) -> list[dict[str, Any]]:
     """Construct structured ObjectiveSpec dicts for every distinct question aspect."""
-    dims = [
-        "mechanism",
-        "evidence_of_performance",
-        "external_tools",
-        "failure_modes",
-        "experimental_conditions",
+    requested_dimensions = [
+        dimension for dimension, pattern in (
+            ("evidence_of_performance", r"\b(?:benchmarks?|performance|accuracy|success rate|results)\b"),
+            ("external_tools", r"\b(?:external tools|tool use|APIs)\b"),
+            ("failure_modes", r"\b(?:failures?|failure modes?|limitations?|robustness)\b"),
+            ("experimental_conditions", r"\b(?:experimental conditions|settings|baselines|models used)\b"),
+        ) if re.search(pattern, context_suffix or question, re.IGNORECASE)
     ]
     ctx_tokens = [
         w for w in re.findall(r"[A-Za-z0-9][-A-Za-z0-9]*", context_suffix)
@@ -210,7 +211,7 @@ def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_
 
     targets = clauses if len(clauses) >= 2 else [question.strip()]
     objectives: list[dict[str, Any]] = []
-    labels = [_format_clause_label(c) for c in targets[:5]]
+    labels = [c[0].upper() + c[1:] for c in targets[:5]] if len(clauses) >= 2 else [_format_clause_label(targets[0])]
 
     for idx, (clause, label) in enumerate(zip(targets[:5], labels), start=1):
         c_tokens = [
@@ -237,7 +238,7 @@ def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_
             label=label,
             query=search_q,
             sub_question=sub_q,
-            comparison_dimensions=dims if q_type in ("comparison", "literature_review") else dims[:3],
+            comparison_dimensions=(["mechanism", *requested_dimensions] if len(targets) > 1 else []),
             overlap_note=overlap_note,
             required_evidence_count=1,
             title_guesses=[

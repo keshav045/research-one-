@@ -11,16 +11,18 @@ Two-Tier Verification Architecture:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
-from typing import Any, List, Tuple, Optional, Dict
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from ..models.schemas import (
     Paper,
     Citation,
     CitationStatus,
     Claim,
+    DimensionCoverage,
     Evidence,
     EvidenceRecord,
     ObjectiveCoverage,
@@ -30,11 +32,13 @@ from ..models.schemas import (
 from ..config import settings
 from .vector_store import VectorStore, PassageRecord
 from .ranker import get_reranker
+from .query_planner import META_WORDS, STOP_WORDS
 from .text_utils import split_into_sentences
 from .nli_verifier import (
     _evaluate_batch_pairs,
     _get_calibrated_thresholds,
     check_numerical_assertion,
+    extract_benchmark_names,
     extract_structured_evidence_fields,
 )
 
@@ -61,6 +65,7 @@ _META_PROCEDURAL_REGEX = re.compile(
     r"we\s+(?:organize|refer\s+the\s+reader|begin\s+by\s+describing|outline\s+the\s+structure))\b",
     re.IGNORECASE,
 )
+_RESULT_POINTER = re.compile(r"^(?:the\s+(?:main|strongest|full)\s+)?results\b.*\b(?:summarized|reported|listed)\s+in\s+(?:figure|fig\.|table|appendix)\b", re.IGNORECASE)
 _FIRST_PERSON_CONTRIB_REGEX = re.compile(
     r"\b(?:we|our|this\s+paper|this\s+work|in\s+this\s+study|here\s+we)\b",
     re.IGNORECASE,
@@ -193,7 +198,7 @@ def _filter_and_extract_sentences(text: str, counts: Optional[Dict[str, int]] = 
             continue
 
         # Check procedural / meta-text fluff (Section 2 related work, etc.)
-        if _META_PROCEDURAL_REGEX.search(s_clean):
+        if _META_PROCEDURAL_REGEX.search(s_clean) or _RESULT_POINTER.search(s_clean):
             if counts is not None:
                 counts["procedural_fluff"] = counts.get("procedural_fluff", 0) + 1
             continue
@@ -207,6 +212,62 @@ def _filter_and_extract_sentences(text: str, counts: Optional[Dict[str, int]] = 
     )
     sentences.sort(key=lambda s: 1 if _INFORMATIVE_KEYWORDS.search(s) else 0, reverse=True)
     return sentences
+
+
+def _source_sentence(passage: str, quote: str) -> str:
+    """Use the quoted sentence as the NLI premise when it can be located in the passage."""
+    return next((sentence for sentence in split_into_sentences(passage) if quote in sentence), passage)
+
+
+DIMENSION_LABELS = {
+    "mechanism": "Mechanism",
+    "evidence_of_performance": "Benchmark results",
+    "external_tools": "External tools",
+    "failure_modes": "Failure modes",
+    "experimental_conditions": "Experimental conditions",
+}
+_DIMENSION_SEARCH_TERMS = {
+    "mechanism": "method approach proposed reasoning actions prompting",
+    "evidence_of_performance": "benchmark accuracy success rate performance results evaluation outperforms",
+    "external_tools": "API tools search calculator external environment",
+    "failure_modes": "failure failures failed error errors hallucination brittle limitations sensitivity",
+    "experimental_conditions": "experiments setup baseline ablation dataset conditions",
+}
+
+
+def evidence_dimensions(text: str) -> dict[str, Literal["supported", "partial"]]:
+    """Classify usable evidence and flag performance claims with missing context."""
+    dimensions: dict[str, Literal["supported", "partial"]] = {}
+    categories = (
+        ("failure_modes", r"\b(?:fail(?:s|ed|ing|ures?)|errors?|hallucinations?|sensitivity|limitations?|brittle|struggl\w*|cannot handle)\b"),
+        ("external_tools", r"\b(?:external (?:tools?|knowledge bases?|apis?)|search engines?|calculators?|tool calls?|api calls?|wikipedia api)\b"),
+        ("evidence_of_performance", r"\b(?:outperform\w*|accuracy|f1|success rate|state of the art|improv\w*)\b|\d\s*%"),
+        ("experimental_conditions", r"\b(?:ablation|alternative configuration|variant|isolating whether|datasets?|baselines?|evaluat\w*|experiments?)\b"),
+    )
+    for name, pattern in categories:
+        if re.search(pattern, text, re.IGNORECASE):
+            dimensions[name] = "supported"
+    ablation = re.search(r"\b(?:ablation|alternative configuration|variant|isolating whether)\b", text, re.IGNORECASE)
+    mechanism = r"\b(?:propos\w*|introduc\w*|mechanism|combin\w*|integrat\w*|augment\w*|interleav\w*|alternat\w*|intermediate reasoning steps)\b"
+    if not ablation and re.search(mechanism, text, re.IGNORECASE):
+        dimensions["mechanism"] = "supported"
+    if "evidence_of_performance" in dimensions:
+        fields = extract_structured_evidence_fields(text)
+        if not (extract_benchmark_names(text) and fields["metric_name"] and fields["value"]):
+            dimensions["evidence_of_performance"] = "partial"
+    return dimensions
+
+
+def dimension_coverage(
+    required: list[str], records: list[EvidenceRecord],
+) -> dict[str, DimensionCoverage]:
+    coverage = {}
+    for dimension in required:
+        supporting = [e.claim_id for e in records if e.dimensions.get(dimension) == "supported"]
+        partial = [e.claim_id for e in records if e.dimensions.get(dimension) == "partial"]
+        status = "supported" if supporting else "partial" if partial else "missing"
+        coverage[dimension] = DimensionCoverage(status=status, supporting_evidence_ids=supporting, partial_evidence_ids=partial)
+    return coverage
 
 
 def _empty_removal_counts() -> Dict[str, int]:
@@ -224,7 +285,7 @@ def _normalize_objective_items(
     question: str,
     sub_questions: list[str],
     objectives: Optional[list[Any]],
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     if objectives:
         items = []
         for idx, obj in enumerate(objectives, start=1):
@@ -238,12 +299,13 @@ def _normalize_objective_items(
                 label = getattr(obj, "label", f"Objective {idx}")
                 sub_q = getattr(obj, "sub_question", "") or getattr(obj, "query", "") or question
                 query = getattr(obj, "query", "") or sub_q
-            items.append({"objective_id": oid, "label": label, "sub_question": sub_q, "query": query})
+            dims = obj.get("comparison_dimensions", []) if isinstance(obj, dict) else obj.comparison_dimensions
+            items.append({"objective_id": oid, "label": label, "sub_question": sub_q, "query": query, "dimensions": dims})
         return items
 
     queries = sub_questions if sub_questions else [question]
     return [
-        {"objective_id": f"obj-{idx}", "label": q[:80], "sub_question": q, "query": q}
+        {"objective_id": f"obj-{idx}", "label": q[:80], "sub_question": q, "query": q, "dimensions": []}
         for idx, q in enumerate(queries, start=1)
     ]
 
@@ -257,6 +319,8 @@ def extract_and_verify_evidence_with_records(
     anchor_paper_id: Optional[str] = None,
     objectives: Optional[list[Any]] = None,
     anchor_by_objective: Optional[Dict[str, Optional[Paper]]] = None,
+    focus_dimensions: Optional[dict[str, list[str]]] = None,
+    prior_evidence: Optional[list[EvidenceRecord]] = None,
 ) -> Tuple[
     List[Claim],
     List[Citation],
@@ -280,6 +344,7 @@ def extract_and_verify_evidence_with_records(
             status="MISSING",
             anchor_paper_id=getattr((anchor_by_objective or {}).get(item["objective_id"]), "id", None),
             gap_reason="No verified evidence extracted for this objective.",
+            dimensions=dimension_coverage(item["dimensions"], []),
         )
         for item in obj_items
     }
@@ -291,6 +356,12 @@ def extract_and_verify_evidence_with_records(
     paper_map: Dict[str, Paper] = {p.id: p for p in papers}
     reranker = get_reranker()
     per_obj_passages_k = int(getattr(settings, "PASSAGES_PER_OBJECTIVE", 8))
+    scoped_comparison = bool(objectives) and len(obj_items) > 1
+    anchors = anchor_by_objective or {}
+
+    def paper_in_scope(paper_id: str, objective_id: str) -> bool:
+        assigned = getattr(paper_map.get(paper_id), "objective_ids", None) or []
+        return not scoped_comparison or not assigned or objective_id in assigned
 
     logger.info(
         "[Evidence] Extracting evidence across %d objectives/aspects (anchor: %s)...",
@@ -308,30 +379,61 @@ def extract_and_verify_evidence_with_records(
 
     for item in obj_items:
         obj_id = item["objective_id"]
+        if focus_dimensions is not None and obj_id not in focus_dimensions:
+            continue
         sub_q = item["sub_question"]
-        obj_anchor = (anchor_by_objective or {}).get(obj_id)
+        obj_anchor = anchors.get(obj_id)
         obj_anchor_id = getattr(obj_anchor, "id", None) or anchor_paper_id
-
-        if hasattr(vector_store, "search_hybrid"):
-            retrieved_candidates = vector_store.search_hybrid(sub_q, top_k=per_obj_passages_k)
-        else:
-            retrieved_candidates = vector_store.search(sub_q, top_k=per_obj_passages_k)
+        retrieval_query = item["label"] if scoped_comparison else sub_q
+        hybrid_search = getattr(vector_store, "search_hybrid", None)
 
         chosen_passages: list[tuple[PassageRecord, float]] = []
         if obj_anchor_id:
-            anchor_scored = vector_store.search_paper(obj_anchor_id, sub_q, top_k=5)
+            anchor_limit = min(5, per_obj_passages_k)
+            if scoped_comparison and hybrid_search:
+                # Within the designated paper, search for findings across benchmarks as well as the method itself.
+                paper_name = obj_anchor.title.split(":", 1)[0] if obj_anchor else retrieval_query
+                dimensions = (focus_dimensions or {}).get(obj_id, item["dimensions"])
+                if dimensions:
+                    dimension_hits = []
+                    for dimension in dimensions:
+                        dim_query = _DIMENSION_SEARCH_TERMS.get(dimension, dimension.replace("_", " "))
+                        dimension_hits.append(hybrid_search(
+                            f"{paper_name} {dim_query}", top_k=2, paper_id=obj_anchor_id,
+                            dense_top_k=12, bm25_top_k=12, rerank_top_k=6,
+                        ))
+                    by_passage_id = {}
+                    for rank in range(2):
+                        for hits in dimension_hits:
+                            if rank < len(hits):
+                                record, score = hits[rank]
+                                by_passage_id.setdefault(record.passage.id, (record, score))
+                    anchor_scored = list(by_passage_id.values())[:max(anchor_limit, min(per_obj_passages_k, len(dimensions)))]
+                else:
+                    anchor_scored = hybrid_search(f"{paper_name} mechanism benchmark results limitations", top_k=anchor_limit, paper_id=obj_anchor_id)
+            else:
+                anchor_scored = vector_store.search_paper(obj_anchor_id, retrieval_query, top_k=anchor_limit)
             if not anchor_scored:
-                anchor_records = [r for r in getattr(vector_store, "records", []) if r.paper_id == obj_anchor_id][:5]
+                anchor_records = [r for r in getattr(vector_store, "records", []) if r.paper_id == obj_anchor_id][:anchor_limit]
                 anchor_scored = [(r, 0.8) for r in anchor_records]
-            chosen_passages = list(anchor_scored[:5])
-            for r, sc in retrieved_candidates:
-                if r.paper_id != obj_anchor_id:
-                    if len(chosen_passages) >= per_obj_passages_k:
-                        break
-                    if not any(r.passage.id == cp[0].passage.id for cp in chosen_passages):
-                        chosen_passages.append((r, sc))
-        else:
-            chosen_passages = list(retrieved_candidates[:per_obj_passages_k])
+            chosen_passages.extend(anchor_scored)
+
+        if scoped_comparison and hybrid_search and len(chosen_passages) < per_obj_passages_k:
+            matched = next((p for p in papers if p.id != obj_anchor_id and obj_id in (p.objective_ids or [])), None)
+            if matched:
+                quota = min(2, per_obj_passages_k - len(chosen_passages))
+                chosen_passages.extend(hybrid_search(retrieval_query, top_k=quota, paper_id=matched.id))
+
+        if len(chosen_passages) < per_obj_passages_k:
+            search = hybrid_search or vector_store.search
+            retrieved_candidates = search(retrieval_query, top_k=per_obj_passages_k * (2 if scoped_comparison else 1))
+            chosen_ids = {r.passage.id for r, _ in chosen_passages}
+            for rec, score in retrieved_candidates:
+                if len(chosen_passages) >= per_obj_passages_k:
+                    break
+                if rec.passage.id not in chosen_ids and paper_in_scope(rec.paper_id, obj_id):
+                    chosen_passages.append((rec, score))
+                    chosen_ids.add(rec.passage.id)
 
         seen_p_texts: set[str] = set()
         sub_passages: list[tuple[PassageRecord, float]] = []
@@ -350,7 +452,7 @@ def extract_and_verify_evidence_with_records(
             rec_paper = paper_map.get(rec.paper_id)
             rec_authors_lower = " ".join(rec_paper.authors).lower() if (rec_paper and rec_paper.authors) else ""
 
-            for sent in sentences[:3]:
+            for sentence_rank, sent in enumerate(sentences[:3]):
                 ext_author_matches = re.findall(r"\b([A-Z][a-zA-Z\-]+)\s+(?:et\s+al\.?|\(\d{4}\))", sent)
                 has_own_contrib = bool(_FIRST_PERSON_CONTRIB_REGEX.search(sent))
                 target_rec = rec
@@ -361,7 +463,7 @@ def extract_and_verify_evidence_with_records(
                     if not any(a.lower() in rec_authors_lower for a in ext_author_matches):
                         matched_other_paper = None
                         for p in papers:
-                            if p.id != rec_paper.id and p.authors:
+                            if p.id != rec_paper.id and p.authors and paper_in_scope(p.id, obj_id):
                                 p_auths = " ".join(p.authors).lower()
                                 if any(a.lower() in p_auths for a in ext_author_matches):
                                     matched_other_paper = p
@@ -391,7 +493,9 @@ def extract_and_verify_evidence_with_records(
                 candidate_claims.append({
                     "objective_id": obj_id,
                     "sub_q": sub_q,
+                    "relevance_query": retrieval_query,
                     "sentence": sent,
+                    "sentence_rank": sentence_rank,
                     "record": target_rec,
                     "passage_text": target_passage_text,
                     "passage_score": target_score,
@@ -403,15 +507,14 @@ def extract_and_verify_evidence_with_records(
         len(candidate_claims), len(obj_items), removal_counts,
     )
 
-    if not candidate_claims:
-        return [], [], [], removal_counts, [], cov_map
-
     # Balance candidate claims across objectives so all objectives reach gating/NLI
     cap_candidates = max(24, len(obj_items) * 10)
     if len(candidate_claims) > cap_candidates:
         by_obj: Dict[str, List[Dict]] = {}
         for c in candidate_claims:
             by_obj.setdefault(c["objective_id"], []).append(c)
+        for items in by_obj.values():
+            items.sort(key=lambda c: c["sentence_rank"])
         balanced: List[Dict] = []
         idx_cursor = 0
         while len(balanced) < cap_candidates:
@@ -427,29 +530,49 @@ def extract_and_verify_evidence_with_records(
             idx_cursor += 1
         candidate_claims = balanced
 
-    # CrossEncoder relevance scores
-    if reranker is not None:
+    # CrossEncoder relevance scores, or conservative matching when the model is unavailable.
+    rel_scores = []
+    if reranker is not None and candidate_claims:
         rel_pairs = []
         for c in candidate_claims:
             rec_p = paper_map.get(c["record"].paper_id)
-            obj_anchor = (anchor_by_objective or {}).get(c["objective_id"])
+            obj_anchor = anchors.get(c["objective_id"])
             is_anc = c["record"].paper_id == (getattr(obj_anchor, "id", None) or anchor_paper_id)
             if is_anc and rec_p:
-                rel_pairs.append([c["sub_q"], f"{rec_p.title}: {c['sentence']}"])
+                rel_pairs.append([c["relevance_query"], f"{rec_p.title}: {c['sentence']}"])
             else:
-                rel_pairs.append([c["sub_q"], c["sentence"]])
-        raw_rel = reranker.predict(rel_pairs, batch_size=32)
-        rel_scores = [1.0 / (1.0 + math.exp(-float(s))) for s in raw_rel]
-    else:
-        rel_scores = [0.5 for _ in candidate_claims]
+                rel_pairs.append([c["relevance_query"], c["sentence"]])
+        try:
+            raw_rel = reranker.predict(rel_pairs, batch_size=32)
+            rel_scores = [1.0 / (1.0 + math.exp(-float(s))) for s in raw_rel]
+        except Exception as exc:
+            logger.warning("[Evidence] Relevance reranker unavailable: %s", exc)
+    if len(rel_scores) != len(candidate_claims):
+        generic = STOP_WORDS | META_WORDS | {"language", "large", "research", "evidence", "results", "experimental", "reasoning"}
+
+        def topic_terms(text: str) -> set[str]:
+            return {token for token in re.findall(r"[a-z0-9]+", text.casefold()) if len(token) > 2 and token not in generic}
+
+        rel_scores = []
+        for c in candidate_claims:
+            paper_id = c["record"].paper_id
+            anchor = anchors.get(c["objective_id"])
+            anchor_match = paper_id == (getattr(anchor, "id", None) or anchor_paper_id)
+            topic_match = bool(topic_terms(c["relevance_query"]) & topic_terms(c["sentence"]))
+            if topic_match or (anchor_match and evidence_dimensions(c["sentence"])):
+                rel_scores.append(0.5)
+            else:
+                rel_scores.append(0.0)
 
     # Batch NLI evaluation (falls back cleanly if model cannot load)
     nli_results: Optional[List[Tuple[EntailmentVerdict, float, str]]] = None
-    try:
-        nli_results = _evaluate_batch_pairs([(c["passage_text"], c["sentence"]) for c in candidate_claims])
-    except Exception as exc:
-        logger.warning("[Evidence] NLI batch check unavailable (%s); using calibrated provenance+numerical gate", exc)
-        nli_results = None
+    if candidate_claims:
+        try:
+            nli_results = _evaluate_batch_pairs([
+                (_source_sentence(c["passage_text"], c["sentence"]), c["sentence"]) for c in candidate_claims
+            ])
+        except Exception as exc:
+            logger.warning("[Evidence] NLI batch check unavailable (%s); retaining relevant exact quotes", exc)
 
     rel_threshold = getattr(settings, "RELEVANCE_THRESHOLD", 0.30)
     entail_thresh, _, _ = _get_calibrated_thresholds()
@@ -468,7 +591,7 @@ def extract_and_verify_evidence_with_records(
 
         is_source_match = check_verbatim_source_match(claim_text, p_text)
         num_status, num_reasons = check_numerical_assertion(claim_text, p_text)
-        obj_anchor = (anchor_by_objective or {}).get(obj_id)
+        obj_anchor = anchors.get(obj_id)
         is_anc = record.paper_id == (getattr(obj_anchor, "id", None) or anchor_paper_id)
         eff_threshold = min(rel_threshold, 0.15) if is_anc else rel_threshold
         is_relevant = rel_score >= eff_threshold
@@ -523,20 +646,60 @@ def extract_and_verify_evidence_with_records(
                 "source_match": is_source_match,
                 "numerical_check": num_status,
                 "check_label": nli_label,
+                "passage_id": record.passage.id,
+                "dimensions": evidence_dimensions(claim_text),
             })
+
+    # Keep earlier verified evidence if its paper and source text are still in this corpus.
+    papers_by_canonical = {p.canonical_id or p.id: p for p in papers}
+    sub_questions_by_id = {item["objective_id"]: item["sub_question"] for item in obj_items}
+    for old in prior_evidence or []:
+        paper = papers_by_canonical.get(old.paper_id)
+        if paper is None or old.verdict != "verified" or old.objective_id not in sub_questions_by_id:
+            continue
+        record = next((r for r in vector_store.records if r.paper_id == paper.id
+                       and (old.page is None or r.passage.page == old.page)
+                       and (not old.document_hash or old.document_hash == r.passage.document_hash)
+                       and check_verbatim_source_match(old.exact_quote, r.passage.text)), None)
+        if record is None:
+            continue
+        obj_paper_sets[old.objective_id].add(paper.id)
+        verified_candidates.append({
+            "objective_id": old.objective_id, "record": record, "paper": paper,
+            "sub_q": sub_questions_by_id[old.objective_id], "claim_text": old.claim_text,
+            "rel_score": 0.5, "nli_conf": old.nli_confidence or old.entailment_score or 0.0, "nli_label": old.nli_label,
+            "nli_reason": "Previously verified evidence from the same source passage",
+            "numerical_check": old.numerical_check, "p_text": record.passage.text,
+            "retained": True,
+        })
 
     # Round-robin across objectives after scoring so every covered objective retains badges within max_citations
     by_obj_verified: Dict[str, List[Dict]] = {}
+    best_per_quote: dict[tuple[str, str], Dict] = {}
     for vc in verified_candidates:
         vc_is_ft = 1 if getattr(vc["record"].passage, "source_kind", "pdf") == "pdf" else 0
         vc["_rank_key"] = (
-            1 if (anchor_paper_id and vc["paper"].id == anchor_paper_id) else 0,
+            vc["paper"].id == (getattr(anchors.get(vc["objective_id"]), "id", None) or anchor_paper_id),
             vc_is_ft,
             vc["rel_score"],
+            vc.get("retained", False),
         )
+        quote_key = (vc["paper"].canonical_id or vc["paper"].id, normalize_text_for_match(vc["claim_text"]))
+        if quote_key not in best_per_quote or vc["_rank_key"] > best_per_quote[quote_key]["_rank_key"]:
+            best_per_quote[quote_key] = vc
+    for vc in best_per_quote.values():
         by_obj_verified.setdefault(vc["objective_id"], []).append(vc)
     for lst in by_obj_verified.values():
         lst.sort(key=lambda x: x["_rank_key"], reverse=True)
+    for item in obj_items:
+        candidates = by_obj_verified.get(item["objective_id"], [])
+        primary = {}
+        for dimension in item["dimensions"]:
+            match = next((c for c in candidates if evidence_dimensions(c["claim_text"]).get(dimension) == "supported"), None)
+            if match:
+                primary[id(match)] = match
+        if primary:
+            by_obj_verified[item["objective_id"]] = list(primary.values()) + [c for c in candidates if id(c) not in primary]
 
     ordered_verified: List[Dict] = []
     if len(by_obj_verified) > 1:
@@ -552,12 +715,11 @@ def extract_and_verify_evidence_with_records(
                 break
             idx_r += 1
     else:
-        ordered_verified = sorted(verified_candidates, key=lambda x: x["_rank_key"], reverse=True)
+        ordered_verified = sorted(best_per_quote.values(), key=lambda x: x["_rank_key"], reverse=True)
 
     verified_citations: List[Citation] = []
     claims_list: List[Claim] = []
     evidence_records: List[EvidenceRecord] = []
-    seen_verified_claims: set[str] = set()
 
     badge_counter = 1
     for cand in ordered_verified:
@@ -565,11 +727,6 @@ def extract_and_verify_evidence_with_records(
             break
 
         c_text = cand["claim_text"]
-        c_norm = re.sub(r"[^a-z0-9]", "", c_text.lower())
-        if c_norm in seen_verified_claims:
-            continue
-        seen_verified_claims.add(c_norm)
-
         paper = cand["paper"]
         record = cand["record"]
         obj_id = cand["objective_id"]
@@ -579,12 +736,17 @@ def extract_and_verify_evidence_with_records(
         source_type = "full_text" if src_kind == "pdf" else "abstract_only"
         page_for_record = None if source_type == "abstract_only" else record.passage.page
         page_for_citation = 0 if source_type == "abstract_only" else record.passage.page
-        c_start = getattr(record.passage, "char_start", 0)
-        c_end = getattr(record.passage, "char_end", len(record.passage.text))
+        quote_position = " ".join(record.passage.text.split()).find(c_text)
+        quote_offsets = None
+        if quote_position >= 0:
+            quote_start = record.passage.char_start + quote_position
+            quote_offsets = (quote_start, quote_start + len(c_text))
         doc_hash = getattr(record.passage, "document_hash", None) or getattr(paper, "document_hash", None) or ""
         structured = extract_structured_evidence_fields(c_text)
+        support_type = "semantic" if cand["nli_label"] == "entails" else "quote"
 
-        ev_id = f"ev-{badge_counter}"
+        evidence_key = "\0".join((paper.canonical_id or paper.id, obj_id, normalize_text_for_match(c_text)))
+        ev_id = f"ev-{hashlib.sha256(evidence_key.encode('utf-8')).hexdigest()[:12]}"
         citation_id = f"cite-{badge_counter}"
         authors_str = ", ".join(paper.authors[:2]) + (" et al." if len(paper.authors) > 2 else "")
 
@@ -592,7 +754,7 @@ def extract_and_verify_evidence_with_records(
             id=f"atom-{badge_counter}",
             atomicClaim=c_text,
             matchedSentence=c_text,
-            verdict=EntailmentVerdict.ENTAILS,
+            verdict=EntailmentVerdict.ENTAILS if support_type == "semantic" else EntailmentVerdict.NEUTRAL,
             confidence=cand["nli_conf"],
             reasoning=cand["nli_reason"],
         )
@@ -605,7 +767,7 @@ def extract_and_verify_evidence_with_records(
             passage_id=record.passage.id,
             source_type=source_type,
             page=page_for_record,
-            offsets=(c_start, c_end),
+            offsets=quote_offsets,
             exact_quote=c_text,
             document_hash=doc_hash,
             metric_name=structured.get("metric_name"),
@@ -614,9 +776,13 @@ def extract_and_verify_evidence_with_records(
             dataset=structured.get("dataset"),
             direction=structured.get("direction"),
             nli_label=cand["nli_label"],
-            entailment_score=round(float(cand["nli_conf"]), 3),
+            entailment_score=round(float(cand["nli_conf"]), 3) if support_type == "semantic" else None,
+            nli_confidence=round(float(cand["nli_conf"]), 3) if cand["nli_label"] != "model_unavailable_verbatim" else None,
             numerical_check=cand["numerical_check"],
             verdict="verified",
+            support_type=support_type,
+            section=record.passage.section or None,
+            dimensions=evidence_dimensions(c_text),
         )
         evidence_records.append(ev_rec)
 
@@ -630,15 +796,18 @@ def extract_and_verify_evidence_with_records(
             authors=authors_str,
             year=paper.publicationYear,
             page=page_for_citation,
-            passage=record.passage.text,
+            passage=cand["p_text"],
             highlightSentence=c_text,
             reason=f"{source_type}: verified ({cand['nli_label']}, relevance={rel_sc:.2f}, num={cand['numerical_check']})",
             atomicClaims=[v],
-            entailmentScore=cand["nli_conf"],
+            entailmentScore=cand["nli_conf"] if support_type == "semantic" else None,
             extractionConfidence=rel_sc,
             source_type=source_type,
             evidence_id=ev_id,
             objective_id=obj_id,
+            support_type=support_type,
+            document_hash=doc_hash or None,
+            offsets=quote_offsets,
         )
 
         claim_obj = Claim(
@@ -688,6 +857,11 @@ def extract_and_verify_evidence_with_records(
             full_text_papers_count=ft_papers,
             abstract_only_papers_count=ab_papers,
             passages_count=obj_passage_counts.get(oid, 0),
+            indexed_passages_count=sum(paper_in_scope(r.paper_id, oid) for r in getattr(vector_store, "records", [])),
+            candidate_claims_count=sum(c["objective_id"] == oid for c in candidate_claims),
+            rejected_claims_count=sum(c["objective_id"] == oid for c in rejected_claims),
+            dimensions=dimension_coverage(item["dimensions"], obj_evs),
+            evidence_ids=[e.claim_id for e in obj_evs],
             verified_claims_count=len(obj_evs),
             full_text_verified_count=ft_claims,
             abstract_verified_count=ab_claims,

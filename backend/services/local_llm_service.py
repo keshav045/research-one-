@@ -30,13 +30,15 @@ from ..models.schemas import (
     ComparisonRow,
     EvidenceAppendixEntry,
     MethodComparisonRow,
+    ObjectiveCoverage,
     Paper,
     ReportParagraph,
     ReportSection,
     ResearchDepth,
     ResearchReport,
 )
-from .nli_verifier import extract_structured_evidence_fields, verify_answer_sentences
+from .nli_verifier import extract_benchmark_names, verify_answer_sentences
+from .evidence import evidence_dimensions
 from .text_utils import BROKEN_ABBREVIATION, split_into_sentences
 
 logger = logging.getLogger(__name__)
@@ -338,6 +340,14 @@ def collapse_repeated_citations(text: str) -> str:
     return text
 
 
+def _cited_claim(citation: Citation, badge: int, qualifier: str = "") -> str:
+    if citation.support_type == "quote":
+        quote = citation.highlightSentence or citation.claim
+        return f"The study reports, “{quote}”{qualifier} [{badge}]"
+    text = _normalize_third_person_claim(citation.claim, citation).rstrip(".")
+    return f"{text}{qualifier} [{badge}]" if text else ""
+
+
 def strip_internal_pdf_citations(text: str) -> str:
     """
     Strips raw inline citation brackets from source PDFs (e.g. '[64]', '[1, 2]', '[12-14]')
@@ -399,11 +409,11 @@ async def generate_plain_answer(
     if q_type != "factual_lookup" and n_papers <= 1:
         first_c = verified_citations[0]
         ref_num = ref_index.get(first_c.paperId, 1) if ref_index else 1
-        claim_text = strip_internal_pdf_citations(first_c.claim).rstrip(".")
+        claim_text = _cited_claim(first_c, ref_num)
         honest_answer = (
             f"Research coverage is insufficient to answer this question in general. "
             f"Only {n_papers} relevant paper(s) with usable evidence were retrieved. "
-            f"{claim_text} [{ref_num}]. "
+            f"{claim_text}. "
             f"Insufficient verified evidence was available to compare it against alternative techniques or comprehensively address all facets of the inquiry."
         )
         return honest_answer, "honest_reporting_system", "none"
@@ -412,11 +422,13 @@ async def generate_plain_answer(
     claims_context = []
     for c in verified_citations[:10]:
         r_num = ref_index.get(c.paperId, c.badgeNumber) if ref_index else c.badgeNumber
-        c_claim = _sanitize_untrusted_text(_normalize_third_person_claim(c.claim, c))
+        c_claim = _sanitize_untrusted_text(
+            c.highlightSentence or c.claim if c.support_type == "quote" else _normalize_third_person_claim(c.claim, c)
+        )
         src_type = getattr(c, "source_type", "full_text")
         scope_tag = f"Page {c.page}" if (src_type == "full_text" and getattr(c, "page", 0) > 0) else "Abstract-only (full-text unverified)"
         claims_context.append(
-            f"[{r_num}] {c_claim} (Paper: '{_sanitize_untrusted_text(c.paperTitle)}', Authors: {c.authors}, Year: {c.year}, Scope: {scope_tag})"
+            f"[{r_num}] {c_claim} (Paper: '{_sanitize_untrusted_text(c.paperTitle)}', Authors: {c.authors}, Year: {c.year}, Scope: {scope_tag}, Support: {c.support_type or 'verified evidence'})"
         )
     claims_block = "\n".join(claims_context)
 
@@ -431,7 +443,8 @@ async def generate_plain_answer(
         "2. Preserve the bracketed citation markers [n] directly adjacent to each asserted fact.\n"
         "3. Output PLAIN TEXT ONLY in third person. Do not output markdown titles, lists, or JSON.\n"
         "4. Match named authors to the cited paper.\n"
-        "5. Report comparisons only for the specific task and conditions in the evidence. "
+        "5. Format quotation-only evidence as The study reports, “exact text” [n]. "
+        "Give each independent claim its own citation. Report comparisons only for the specific task and conditions in the evidence. "
         "State gaps when a requested method lacks comparable evidence. Avoid declaring an overall winner."
     )
 
@@ -457,7 +470,7 @@ async def generate_plain_answer(
             continue
         seen_fallback_claims.add(norm)
         r_num = ref_index.get(c.paperId, getattr(c, "badgeNumber", 1)) if ref_index else getattr(c, "badgeNumber", 1)
-        body_sentences.append(f"{text} [{r_num}].")
+        body_sentences.append(f"{_cited_claim(c, r_num)}.")
 
     fb_provider = "deterministic_fallback" if not provider_used or provider_used == "none" else f"{provider_used} (failed)"
     return " ".join(body_sentences), fb_provider, "none"
@@ -494,8 +507,9 @@ def build_methodology_from_stats(
         "",
         f"- **Corpus Ingestion**: Queried academic open access indices; ingested {len(papers)} candidate papers across {src_summary}.",
         anchor_line,
-        f"- **Full-Text Passage Extraction**: Extracted and indexed {total_passages} passages via PyMuPDF (full-text) with abstract metadata fallback.",
-        "- **Hybrid Retrieval & NLI Verification**: Evaluated candidate assertions via Dense + BM25 + RRF + MS-MARCO reranking, DeBERTa NLI, and deterministic numerical checks.",
+        f"- **Passage Extraction**: Collected {total_passages} passages from PDFs or abstract metadata when full text was unavailable.",
+        "- **Retrieval & Verification**: Retrieved passages with dense and BM25 search, with reranking when available. "
+        "Verification checked source text and numerical consistency and used NLI when available.",
         f"- **Writer-stage check**: {integrity_display} of draft answer claims passed before final report assembly.",
     ]
     return "\n".join(lines)
@@ -583,38 +597,42 @@ def build_method_comparison(
             obj_cites = [c for c in citation_pool if not c.objective_id]
 
         row = MethodComparisonRow(objective_id=oid, method=label, source_type="none", attribution="")
-        used: dict[str, Citation] = {}
+        field_evidence: dict[str, tuple[tuple[bool, bool], str, Citation]] = {}
+        benchmarks: dict[str, tuple[str, Citation]] = {}
+        categories = {"failure_modes": "failure_modes", "external_tools": "external_tools",
+                      "evidence_of_performance": "reported_result", "mechanism": "mechanism",
+                      "experimental_conditions": "experimental_conditions"}
         for c in obj_cites:
             text = _normalize_third_person_claim(c.claim, c).rstrip(".")
             if not text:
                 continue
-            low = text.lower()
             badge = f"[{ref_index[c.paperId]}]"
-            tagged = f"{text} {badge}"
-            categories = (
-                ("failure_modes", r"\b(?:failures?|errors?|hallucinations?|sensitivity|limitations?|brittle)\b"),
-                ("external_tools", r"\b(?:external (?:tools?|knowledge bases?|apis?)|search engine|calculator|tool calls?|api calls?)\b"),
-                ("reported_result", r"\b(?:outperform\w*|accuracy|f1|success rate|state of the art|improv\w*)\b|\d\s*%"),
-                ("mechanism", r"\b(?:propos\w*|mechanism|combin\w*|integrat\w*|alternat\w*|augment\w*|interleav\w*)\b"),
-                ("experimental_conditions", r"\b(?:datasets?|benchmarks?|baselines?|evaluat\w*|experiments?)\b"),
-            )
-            for field, pattern in categories:
-                if re.search(pattern, low):
-                    if getattr(row, field) == "Not established":
-                        setattr(row, field, tagged)
-                        used[c.id] = c
+            tagged = _cited_claim(c, ref_index[c.paperId])
+            datasets = extract_benchmark_names(text)
+            dimensions = evidence_dimensions(text)
+            for dimension, field in categories.items():
+                if dimension in dimensions:
+                    priority = (dimensions[dimension] == "supported", bool(datasets and re.search(r"\d\s*%", text))) if field == "reported_result" else (False, False)
+                    if field not in field_evidence or priority > field_evidence[field][0]:
+                        field_evidence[field] = priority, tagged, c
                     break
 
             ev = ev_by_id.get(c.evidence_id)
-            dataset = getattr(ev, "dataset", None) or extract_structured_evidence_fields(text).get("dataset")
-            if dataset and row.dataset == "Not established":
-                row.benchmark = row.dataset = f"{dataset} {badge}"
-                used[c.id] = c
+            for dataset in datasets:
+                benchmarks.setdefault(dataset.lower(), (f"{dataset} {badge}", c))
             for field in ("model", "baseline"):
                 value = getattr(ev, field, None)
-                if value and getattr(row, field) == "Not established":
-                    setattr(row, field, f"{value} {badge}")
-                    used[c.id] = c
+                if value and field not in field_evidence:
+                    field_evidence[field] = (False, False), f"{value} {badge}", c
+
+        used: dict[str, Citation] = {}
+        for field, (_, statement, cite) in field_evidence.items():
+            setattr(row, field, statement)
+            used[cite.id] = cite
+        if benchmarks:
+            named = list(benchmarks.values())[:3]
+            row.benchmark = row.dataset = "; ".join(value for value, _ in named)
+            used.update((cite.id, cite) for _, cite in named)
 
         if used:
             source_types = {c.source_type for c in used.values()}
@@ -653,19 +671,22 @@ def build_evidence_appendix(
         p_obj = paper_map.get(c.paperId)
         canon_pid = (getattr(p_obj, "canonical_id", None) if p_obj else None) or c.paperId
         nli_label = ev.nli_label if ev else None
+        quote = (ev.exact_quote if ev else None) or c.highlightSentence or c.claim
 
         entries.append(
             EvidenceAppendixEntry(
                 claim_id=getattr(c, "evidence_id", None) or c.id,
-                claim=_normalize_third_person_claim(c.claim, c),
+                claim=quote if c.support_type == "quote" else _normalize_third_person_claim(c.claim, c),
                 citation=f"[{r_num}]",
                 paper_id=canon_pid,
                 paper_title=c.paperTitle,
                 page_or_source=page_scope,
-                quote=(getattr(ev, "exact_quote", None) if ev else None) or c.highlightSentence or c.claim,
+                quote=quote,
                 verdict="verified",
                 nli_label=nli_label,
-                verification_basis=("Verbatim source match" if nli_label and nli_label != "entails" else None),
+                verification_basis=("Literal source quotation" if c.support_type == "quote" else
+                                    "Semantic entailment" if c.support_type == "semantic" else
+                                    "Verbatim source match" if nli_label and nli_label != "entails" else None),
                 entailment_score=c.entailmentScore if nli_label in (None, "entails") else None,
                 numerical_check=(getattr(ev, "numerical_check", None) if ev else None) or "not_applicable",
             )
@@ -762,6 +783,10 @@ async def synthesize_report(
     evidence_records = list(dbg.get("evidence_records") or [])
     method_comparison = build_method_comparison(papers, citations, evidence_records, objectives, ref_index)
     evidence_appendix = build_evidence_appendix(papers, citations, evidence_records, ref_index)
+    comparison_statements = {
+        getattr(row, field) for row in method_comparison
+        for field in ("mechanism", "reported_result", "external_tools", "failure_modes", "experimental_conditions")
+    }
 
     # 1. Generate plain-text claim sentences using reference indices
     raw_claims, writer_provider, writer_model = await generate_plain_answer(
@@ -795,7 +820,7 @@ async def synthesize_report(
             if c_txt and c_txt.lower() not in seen_fb:
                 seen_fb.add(c_txt.lower())
                 r_num = ref_index.get(c.paperId, getattr(c, "badgeNumber", 1))
-                fallback_sents.append(f"{c_txt} [{r_num}].")
+                fallback_sents.append(f"{_cited_claim(c, r_num)}.")
         if fallback_sents:
             fb_raw = " ".join(fallback_sents)
             verified_answer, integrity, verified_details, removed_details = verify_answer_sentences(
@@ -826,45 +851,13 @@ async def synthesize_report(
     def _clean_section_citations(text: str) -> str:
         if not text:
             return ""
-        t = re.sub(r"\[(\d+)\]", _validate_ref, text)
-        t = collapse_repeated_citations(t)
-        t = re.sub(r"\s+([.,;:!?])", r"\1", t)
-        return re.sub(r"\s+", " ", t).strip()
+        parts = re.split(r"(“[^”]*”)", text)
+        for idx in range(0, len(parts), 2):
+            plain = re.sub(r"\[(\d+)\]", _validate_ref, parts[idx])
+            plain = collapse_repeated_citations(plain)
+            parts[idx] = re.sub(r"\s+", " ", re.sub(r"\s+([.,;:!?])", r"\1", plain))
+        return "".join(parts).strip()
 
-    verified_answer = _clean_section_citations(verified_answer)
-
-    # Author-reference alignment: ensure named authors in prose match the cited reference paper
-    def _align_author_citations(sentence: str) -> str:
-        author_m = re.findall(r"\b([A-Z][a-zA-Z\-]+)\s+et\s+al\.?", sentence)
-        cite_m = [int(n) for n in re.findall(r"\[(\d+)\]", sentence)]
-        if author_m and cite_m:
-            for auth in author_m:
-                for c_num in cite_m:
-                    if 1 <= c_num <= ref_count:
-                        ref_paper = references[c_num - 1]
-                        ref_auths_list = getattr(ref_paper, "authors", []) or []
-                        first_auth_lower = ref_auths_list[0].lower() if ref_auths_list else ""
-                        if auth.lower() not in first_auth_lower:
-                            # Prefer a reference where `auth` is the FIRST author (e.g. 'Wei et al.' -> Jason Wei as 1st author)
-                            actual_ref_idx = next(
-                                (
-                                    idx + 1
-                                    for idx, p in enumerate(references)
-                                    if (getattr(p, "authors", None) and auth.lower() in p.authors[0].lower())
-                                ),
-                                None,
-                            )
-                            if not actual_ref_idx and auth.lower() not in " ".join(ref_auths_list).lower():
-                                actual_ref_idx = next(
-                                    (idx + 1 for idx, p in enumerate(references) if auth.lower() in " ".join(getattr(p, "authors", []) or []).lower()),
-                                    None,
-                                )
-                            if actual_ref_idx and actual_ref_idx != c_num:
-                                sentence = sentence.replace(f"[{c_num}]", f"[{actual_ref_idx}]")
-        return sentence
-
-    sents_aligned = [_align_author_citations(s) for s in split_into_sentences(verified_answer)]
-    verified_answer = " ".join(sents_aligned)
     verified_answer = _clean_section_citations(verified_answer)
 
     # 3. Build structured sections from metadata
@@ -951,13 +944,19 @@ async def synthesize_report(
                     unique_f_cites.append(c)
 
             clean_claims = []
-            for c in unique_f_cites[:4]:
+            displayed_cites = []
+            for c in unique_f_cites:
                 c_claim = _normalize_third_person_claim(c.claim, c).rstrip(".")
                 if not c_claim:
                     continue
                 r_num = ref_index.get(c.paperId, 1)
                 abs_note = " (abstract-supported; full-text unverified)" if getattr(c, "source_type", "full_text") == "abstract_only" else ""
-                clean_claims.append(f"{c_claim}{abs_note} [{r_num}].")
+                if objectives and _cited_claim(c, r_num) in comparison_statements:
+                    continue
+                clean_claims.append(f"{_cited_claim(c, r_num, abs_note)}.")
+                displayed_cites.append(c)
+                if len(displayed_cites) >= 4:
+                    break
             p_text = " ".join(clean_claims)
             p_text = _clean_section_citations(p_text)
             if p_text:
@@ -965,7 +964,7 @@ async def synthesize_report(
                     sectionTitle=f,
                     paragraphs=[ReportParagraph(
                         text=p_text,
-                        citations=unique_f_cites[:4],
+                        citations=displayed_cites,
                     )]
                 ))
             top_claim = unique_f_cites[0]
@@ -998,7 +997,7 @@ async def synthesize_report(
                 continue
             r_num = ref_index.get(c.paperId, 1)
             abs_note = " (abstract-supported; full-text unverified)" if getattr(c, "source_type", "full_text") == "abstract_only" else ""
-            clean_claims.append(f"{c_claim}{abs_note} [{r_num}].")
+            clean_claims.append(f"{_cited_claim(c, r_num, abs_note)}.")
         p_text = _clean_section_citations(" ".join(clean_claims))
         if p_text:
             findings.append(ReportSection(
@@ -1009,21 +1008,13 @@ async def synthesize_report(
                 )]
             ))
 
-    # B4: Executive Summary vs Findings - ensure summary doesn't duplicate findings
-    # Summary is at most 3 sentences: coverage sentence + short synthesis
-    summary_sentences = split_into_sentences(verified_answer)
-    if len(summary_sentences) > 3:
-        exec_summary = " ".join(summary_sentences[:3])
-    else:
-        exec_summary = verified_answer
-
     # If findings was empty, populate with citations
-    if not findings and citations:
+    if not findings and citations and not (objectives and method_comparison):
         clean_claims = []
         for c in citations[:4]:
             c_claim = strip_internal_pdf_citations(c.claim).rstrip(".")
             r_num = ref_index.get(c.paperId, 1)
-            clean_claims.append(f"{c_claim} [{r_num}].")
+            clean_claims.append(f"{_cited_claim(c, r_num)}.")
         p_text = " ".join(clean_claims)
         p_text = _clean_section_citations(p_text)
         findings.append(ReportSection(
@@ -1036,22 +1027,28 @@ async def synthesize_report(
 
     # Ensure no sentence > 40 chars appears in both summary and findings
     findings_sentences = set()
+    if objectives:
+        for statement in comparison_statements:
+            findings_sentences.add(" ".join(re.sub(r"\[\d+\]", "", statement).split()).rstrip(". ").lower())
     for sec in findings:
         for p in sec.paragraphs:
             for s in split_into_sentences(p.text):
-                s_norm = " ".join(re.sub(r"\[\d+\]", "", s).split()).strip().lower()
+                s_norm = " ".join(re.sub(r"\[\d+\]", "", s).split()).rstrip(". ").lower()
                 if len(s_norm) > 40:
                     findings_sentences.add(s_norm)
 
     exec_sents_clean = []
-    for s in split_into_sentences(exec_summary):
-        s_norm = " ".join(re.sub(r"\[\d+\]", "", s).split()).strip().lower()
+    for s in split_into_sentences(verified_answer):
+        s_norm = " ".join(re.sub(r"\[\d+\]", "", s).split()).rstrip(". ").lower()
         if len(s_norm) > 40 and s_norm in findings_sentences:
             continue
         exec_sents_clean.append(s)
 
     if missing_objective_labels and len(facet_entries) > 1:
-        exec_sents_clean.insert(0, f"Research coverage is limited. Evidence was insufficient for {', '.join(missing_objective_labels)}.")
+        exec_sents_clean = [s for s in exec_sents_clean if not s.lower().startswith((
+            "research coverage is insufficient", "insufficient verified evidence was available", "only 1 relevant paper",
+        ))]
+        exec_sents_clean.insert(0, f"Evidence was insufficient for {', '.join(missing_objective_labels)}.")
     if not exec_sents_clean:
         exec_sents_clean.append("Research coverage is documented in the detailed findings and limitations.")
     exec_summary = " ".join(exec_sents_clean[:3])
@@ -1112,7 +1109,7 @@ async def synthesize_report(
             f"Anchor confidence: {anchor_confidence.capitalize()}.",
         ]
 
-    if tot_count > 1:
+    if tot_count > 1 and not dbg.get("coverage_by_objective"):
         covered_names = [k for k, v in concept_coverage_map.items() if v == "VERIFIED"]
         if covered_names and missing_objective_labels:
             conclusion_parts.append(
@@ -1135,7 +1132,7 @@ async def synthesize_report(
     anchor_by_obj_map = {}
     for k, v in (dbg.get("anchor_by_objective") or {}).items():
         if v is not None:
-            anchor_by_obj_map[str(k)] = getattr(v, "id", str(v))
+            anchor_by_obj_map[str(k)] = getattr(v, "canonical_id", None) or getattr(v, "id", str(v))
 
     report = ResearchReport(
         original_question=question,
@@ -1168,6 +1165,10 @@ async def synthesize_report(
         full_text_claim_share=ft_share,
         abstract_claim_share=abs_share,
         anchor_by_objective=anchor_by_obj_map,
+        objective_coverage={
+            key: value if isinstance(value, ObjectiveCoverage) else ObjectiveCoverage(**value)
+            for key, value in (dbg.get("coverage_by_objective") or {}).items()
+        },
     )
 
     return report, (integrity if integrity is not None else 0.0), removed_details

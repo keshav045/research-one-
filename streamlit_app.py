@@ -227,6 +227,8 @@ def render_verdict_badge(verdict: str) -> str:
 
 
 def _format_integrity_display(inv: ResearchInvestigation) -> str:
+    if inv.report and inv.report.audit_snapshot:
+        return inv.report.audit_snapshot.integrity_display
     denom = getattr(inv, "integrity_denominator", 0)
     disp = getattr(inv, "citation_integrity_display", "N/A")
     if denom > 0 or (inv.citation_integrity == 0.0 and disp != "N/A"):
@@ -265,6 +267,17 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
     if ft_share is not None and ab_share is not None:
         lines.append(f"- **Provenance Share**: `{ft_share:.1%} full-text` | `{ab_share:.1%} abstract-only`")
     lines.extend(["", "---", "", "## Executive Summary", "", rep.executiveSummary or "No summary available.", ""])
+    if rep.research_coverage:
+        lines.extend([rep.research_coverage, ""])
+    if any(cov.dimensions for cov in rep.objective_coverage.values()):
+        from backend.services.evidence import DIMENSION_LABELS
+
+        lines.extend(["## Required Evidence Coverage", ""])
+        for cov in rep.objective_coverage.values():
+            entries = [f"{DIMENSION_LABELS.get(dim, dim)} — {value.status}" for dim, value in cov.dimensions.items()]
+            if entries:
+                lines.append(f"- **{cov.label}** — {', '.join(entries)}")
+        lines.append("")
 
     if rep.comparisonTable:
         lines.extend([
@@ -1084,6 +1097,16 @@ with tab_research:
                     # Executive Summary
                     st.subheader("Executive Summary")
                     st.markdown(rep.executiveSummary)
+                    if rep.research_coverage:
+                        st.caption(rep.research_coverage)
+                    if any(cov.dimensions for cov in rep.objective_coverage.values()):
+                        from backend.services.evidence import DIMENSION_LABELS
+
+                        st.subheader("Required Evidence Coverage")
+                        st.dataframe([
+                            {"Objective": cov.label, "Dimension": DIMENSION_LABELS.get(dim, dim), "Status": value.status}
+                            for cov in rep.objective_coverage.values() for dim, value in cov.dimensions.items()
+                        ], use_container_width=True)
 
                     # Literature Inventory & Evidence-Backed Method Comparison
                     if rep.comparisonTable:

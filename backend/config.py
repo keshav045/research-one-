@@ -219,6 +219,7 @@ class Settings(BaseSettings):
     LANGGRAPH_MAX_RETRIES: int = 2
     MAX_REPAIRS: int = 2
     RUN_BUDGET_SECONDS: float = 240.0
+    RUN_MAX_PROVIDER_REQUESTS: int = 60
     MAX_LLM_TOKENS_PER_RUN: int = 16000
     MAX_CONCURRENT_REQUESTS: int = 6
 

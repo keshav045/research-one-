@@ -37,7 +37,7 @@ except ImportError:
 
 from ..models.schemas import AtomicClaimVerification, CitationStatus, EntailmentVerdict
 from ..config import offline_evaluation, settings
-from .text_utils import split_into_sentences
+from .text_utils import literal_report_quote, split_into_sentences, without_literal_quote
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +75,8 @@ def get_nli_components():
 # ─── NLI Label Resolution, Thresholds & Deterministic Numerical Verifier ─────
 
 _KNOWN_DATASETS_RE = re.compile(
-    r"\b(GSM8K|HotpotQA|TriviaQA|FEVER|SVAMP|StrategyQA|SQuAD|MMLU|MATH|HumanEval|MBPP|"
-    r"ImageNet|COCO|GLUE|SuperGLUE|WMT\d*|AlpacaEval|MT-Bench|TruthfulQA|ASDiv)\b",
+    r"\b(GSM8K|HotpotQA|TriviaQA|FEVER|SVAMP|StrategyQA|SQuAD|MMLU|HumanEval|MBPP|"
+    r"ImageNet|COCO|GLUE|SuperGLUE|WMT\d*|AlpacaEval|MT-Bench|TruthfulQA|ASDiv|ALFWorld|WebShop|(?-i:MATH|AQuA))\b",
     re.IGNORECASE,
 )
 _NUMERIC_UNIT_RE = re.compile(
@@ -85,6 +85,27 @@ _NUMERIC_UNIT_RE = re.compile(
 )
 _INCREASE_WORDS = {"increase", "increases", "increased", "higher", "outperform", "outperforms", "outperformed", "improve", "improves", "improved", "gain", "gains", "faster", "beats", "beat", "exceeds", "exceeded"}
 _DECREASE_WORDS = {"decrease", "decreases", "decreased", "lower", "worse", "underperform", "underperforms", "degrade", "degrades", "slower", "drops", "dropped", "reduce", "reduces", "reduced"}
+_METRIC_RE = re.compile(r"\b(accuracy|exact\s+match|F1|BLEU|ROUGE|latency|throughput|perplexity|loss|speedup|success\s+rate|pass@\d+)\b", re.IGNORECASE)
+_NUMERIC_REFERENCE_RE = re.compile(r"\b(?:fig(?:ure)?s?|tables?|sections?|appendix|equations?|listings?)\s*\d+(?:\.\d+)*[a-z]?\b", re.IGNORECASE)
+
+
+def _measurement_text(text: str) -> str:
+    return _NUMERIC_REFERENCE_RE.sub("", re.sub(r"\[\d+(?:[\s,–-]+\d+)*\]", "", text or ""))
+
+
+def _contextual_measurements(text: str) -> list[tuple[list[tuple[str, str]], set[str], set[str], set[str], str]]:
+    measurements = []
+    for sentence in split_into_sentences(text):
+        for clause in re.split(r"[;]|(?:,\s*)?\b(?:while|whereas)\b|\band\s+(?=\d+(?:\.\d+)?\s*%)", sentence, flags=re.IGNORECASE):
+            values = [(m[1], _normalize_unit(m[2])) for m in _NUMERIC_UNIT_RE.finditer(clause) if m[2]]
+            metrics = {name.casefold() for name in _METRIC_RE.findall(clause)}
+            datasets = {name.casefold() for name in _KNOWN_DATASETS_RE.findall(clause)}
+            qualifiers = set(re.findall(r"\b(?:within|absolute|relative|percentage points?)\b", clause.casefold()))
+            comparison = re.search(r"\b(?:compared (?:with|to)|relative to|over)\s+([^,.;()]+)", clause, re.IGNORECASE)
+            baseline = " ".join(comparison[1].casefold().split()) if comparison else ""
+            if values:
+                measurements.append((values, metrics, datasets, qualifiers, baseline))
+    return measurements
 
 
 def resolve_nli_label_map(id2label_raw: dict[Any, Any]) -> dict[str, int]:
@@ -149,6 +170,8 @@ def check_numerical_assertion(claim_text: str, premise_text: str) -> tuple[str, 
     of `claim_text` against `premise_text`.
     Returns (status, reasons) where status is 'passed' | 'failed' | 'not_applicable'.
     """
+    claim_text = _measurement_text(claim_text)
+    premise_text = _measurement_text(premise_text)
     claim_nums = [
         (m.group(1), _normalize_unit(m.group(2)))
         for m in _NUMERIC_UNIT_RE.finditer(claim_text or "")
@@ -191,7 +214,7 @@ def check_numerical_assertion(claim_text: str, premise_text: str) -> tuple[str, 
             except ValueError:
                 continue
             if abs(c_f - p_f) <= 1e-4 or (c_unit == "%" and p_unit == "" and abs((c_f / 100.0) - p_f) <= 1e-4):
-                if c_unit and p_unit and c_unit != p_unit:
+                if c_unit and c_unit != p_unit and not (c_unit == "%" and not p_unit and abs(c_f / 100.0 - p_f) <= 1e-4):
                     unit_conflict = True
                 else:
                     matched = True
@@ -220,6 +243,21 @@ def check_numerical_assertion(claim_text: str, premise_text: str) -> tuple[str, 
     if (c_inc and not c_dec and p_dec and not p_inc) or (c_dec and not c_inc and p_inc and not p_dec):
         reasons.append("directional comparison polarity conflicts with source passage")
 
+    if not reasons:
+        contexts = _contextual_measurements(premise_text)
+        for values, metrics, datasets, qualifiers, baseline in _contextual_measurements(claim_text):
+            if not (metrics or datasets or qualifiers or baseline):
+                continue
+            if not any(
+                metrics <= source_metrics and datasets <= source_datasets and qualifiers == source_qualifiers
+                and (not baseline or baseline == source_baseline)
+                and all(value in source_values for value in values)
+                and (len(values) == 1 or [value for value in source_values if value in values] == values)
+                for source_values, source_metrics, source_datasets, source_qualifiers, source_baseline in contexts
+            ):
+                reasons.append("Numeric value and its metric, benchmark, or comparison context do not match a source clause.")
+                break
+
     if reasons:
         return "failed", reasons
     return "passed", []
@@ -234,18 +272,19 @@ def check_author_attribution(claim_text: str, premise_text: str) -> Optional[str
     return None
 
 
+def extract_benchmark_names(text: str) -> list[str]:
+    """Return the benchmark names present in the cited text, in source order."""
+    return list({match.lower(): match for match in _KNOWN_DATASETS_RE.findall(text or "")}.values())
+
+
 def extract_structured_evidence_fields(text: str) -> dict[str, Optional[str]]:
     """Extract quantitative metric/value/unit/dataset heuristics cleanly from a sentence."""
-    m_num = re.search(
-        r"(\d+(?:\.\d+)?)\s*(%|percent|ms|s|x|GB|MB|points)?",
-        text or "",
-        re.IGNORECASE,
-    )
-    ds_match = _KNOWN_DATASETS_RE.search(text or "")
-    metric_match = re.search(
-        r"\b(accuracy|exact\s+match|EM|F1|BLEU|ROUGE|latency|throughput|perplexity|loss|speedup|success\s+rate|pass@\d+)\b",
-        text or "",
-        re.IGNORECASE,
+    cleaned = _measurement_text(text)
+    datasets = extract_benchmark_names(text)
+    metric_match = _METRIC_RE.search(cleaned)
+    values = list(_NUMERIC_UNIT_RE.finditer(cleaned))
+    m_num = next((match for match in values if match[2]), None) or next(
+        (match for match in values if not (match[1].isdigit() and 1900 <= int(match[1]) <= 2100)), None,
     )
     dir_match = re.search(
         r"\b(outperform\w*|improv\w*|increas\w*|reduc\w*|lower\w*|higher|faster|slower)\b",
@@ -257,14 +296,14 @@ def extract_structured_evidence_fields(text: str) -> dict[str, Optional[str]]:
     if m_num:
         cand_v = m_num.group(1)
         cand_u = m_num.group(2)
-        if cand_u or not (len(cand_v) == 4 and cand_v.isdigit() and 1900 <= int(cand_v) <= 2100):
+        if cand_u or (metric_match and not (len(cand_v) == 4 and cand_v.isdigit() and 1900 <= int(cand_v) <= 2100)):
             val_str = cand_v
             unit_str = _normalize_unit(cand_u) if cand_u else None
     return {
         "metric_name": metric_match.group(1) if metric_match else None,
         "value": val_str,
         "unit": unit_str,
-        "dataset": ds_match.group(1) if ds_match else None,
+        "dataset": datasets[0] if datasets else None,
         "direction": dir_match.group(1).lower() if dir_match else None,
     }
 
@@ -514,6 +553,13 @@ def _extract_premise_for_citation(cit: Any) -> str:
     return " ".join(sents[start_idx:end_idx])
 
 
+def matches_report_quote(quote: str, citation: Any) -> bool:
+    normalized = " ".join(quote.split())
+    expected = " ".join((getattr(citation, "highlightSentence", "") or getattr(citation, "claim", "")).split())
+    passage = " ".join((getattr(citation, "passage", "") or "").split())
+    return bool(normalized and normalized == expected and normalized in passage)
+
+
 def verify_answer_sentences(
     answer_text: str,
     citations: list[Any],
@@ -590,11 +636,13 @@ def verify_answer_sentences(
     explicit_thresh = getattr(settings, "NLI_ENTAIL_THRESHOLD", None)
     threshold = float(explicit_thresh) if (explicit_thresh is not None and explicit_thresh != 0.80) else cal_entail
     pairs_to_eval: list[tuple[str, str, str, list[int]]] = []
+    directly_supported: dict[str, str] = {}
 
     for sent in claim_sentences:
-        badges = [int(m) for m in re.findall(r"\[(\d+)\]", sent)]
-        clean_hypothesis = re.sub(r"\[\d+(?:,\s*\d+)*\]", "", sent).strip()
-        if badges:
+        literal = literal_report_quote(sent)
+        badges = [int(m) for m in re.findall(r"\[(\d+)\]", without_literal_quote(sent))]
+        clean_hypothesis = literal or re.sub(r"\[\d+(?:,\s*\d+)*\]", "", sent).strip()
+        if badges and all(b in badge_cites for b in badges):
             # Instead of concatenating ALL citations sharing badge [b] (which exceeds 512 tokens
             # when 6-8 claims come from Paper [1] and truncates later passages), select the single
             # best-matching citation premise per badge based on token overlap with clean_hypothesis.
@@ -614,6 +662,19 @@ def verify_answer_sentences(
                 for bc in ranked_c[:2]:
                     premise_parts.append(_extract_premise_for_citation(bc))
             premise_text = " ".join(premise_parts) if premise_parts else ""
+            if literal:
+                if all(any(matches_report_quote(literal, c) for c in badge_cites[b]) for b in badges):
+                    directly_supported[sent] = "literal_quote"
+                else:
+                    premise_text = ""
+            else:
+                normalized = " ".join(clean_hypothesis.casefold().split()).rstrip(". ")
+                if all(any(
+                    getattr(c, "support_type", None) != "quote"
+                    and " ".join(c.claim.casefold().split()).rstrip(". ") == normalized
+                    for c in badge_cites[b]
+                ) for b in badges):
+                    directly_supported[sent] = "verified_claim"
         else:
             premise_text = ""
 
@@ -656,7 +717,7 @@ def verify_answer_sentences(
         neural_indices: list[int] = []
         neural_pairs: list[tuple[str, str]] = []
 
-        for idx_item, (premise, hypothesis, _, _) in enumerate(valid_items):
+        for idx_item, (premise, hypothesis, original_sent, _) in enumerate(valid_items):
             num_status, num_reasons = check_numerical_assertion(hypothesis, premise)
             if num_status == "failed":
                 batch_results[idx_item] = (
@@ -665,12 +726,8 @@ def verify_answer_sentences(
                     f"Numerical/benchmark check failed: {'; '.join(num_reasons)}",
                 )
                 continue
-            lex_v, lex_c, lex_r = _answer_sentence_fallback_entailment(premise, hypothesis)
-            if lex_v == EntailmentVerdict.ENTAILS and lex_c >= 0.85:
-                # Direct provenance & numeric match with verified passage — skip heavy neural forward pass
-                batch_results[idx_item] = (lex_v, lex_c, lex_r)
-            elif lex_v == EntailmentVerdict.CONTRADICTS:
-                batch_results[idx_item] = (lex_v, lex_c, lex_r)
+            if original_sent in directly_supported:
+                batch_results[idx_item] = (EntailmentVerdict.ENTAILS, 1.0, "Exact match to source quotation or a verified input claim.")
             else:
                 neural_indices.append(idx_item)
                 neural_pairs.append((premise, hypothesis))
@@ -679,34 +736,25 @@ def verify_answer_sentences(
             try:
                 neural_res = _evaluate_batch_pairs(neural_pairs)
             except Exception as exc:
-                logger.warning("[NLI-Answer] Batch inference failed, using answer-level lexical/numeric entailment fallback: %s", exc)
-                neural_res = [_answer_sentence_fallback_entailment(p, h) for p, h in neural_pairs]
+                logger.warning("[NLI-Answer] Batch inference failed for paraphrases: %s", exc)
+                neural_res = [_heuristic_entailment(p, h, p) for p, h in neural_pairs]
             for idx_item, res_item in zip(neural_indices, neural_res):
                 batch_results[idx_item] = res_item
 
         for (premise, hypothesis, original_sent, badges), (verdict, confidence, reasoning) in zip(valid_items, batch_results):
             num_status, num_reasons = check_numerical_assertion(hypothesis, premise)
-            lex_verdict, lex_conf, lex_reason = _answer_sentence_fallback_entailment(premise, hypothesis)
-            is_entailed = (num_status != "failed") and (
-                (verdict == EntailmentVerdict.ENTAILS and confidence >= threshold)
-                or (
-                    verdict != EntailmentVerdict.CONTRADICTS
-                    and lex_verdict == EntailmentVerdict.ENTAILS
-                    and lex_conf >= 0.85
-                )
-            )
-            eff_conf = max(confidence, lex_conf) if is_entailed else confidence
-            eff_reason = reasoning if (verdict == EntailmentVerdict.ENTAILS and confidence >= threshold) else lex_reason
-            if is_entailed:
+            if num_status != "failed" and verdict == EntailmentVerdict.ENTAILS and confidence >= threshold:
+                basis = directly_supported.get(original_sent, "semantic")
                 verified_claim_sentences.append(original_sent)
                 verified_details.append({
                     "sentence": original_sent,
                     "type": "claim",
-                    "entailment_score": eff_conf,
+                    "entailment_score": None if basis == "literal_quote" else confidence,
                     "numerical_check": num_status,
                     "verdict": "VERIFIED",
                     "badges": badges,
-                    "reasoning": eff_reason,
+                    "reasoning": reasoning,
+                    "support_type": basis,
                 })
             else:
                 removed_details.append({
@@ -744,40 +792,3 @@ def verify_answer_sentences(
     verified_answer_text = " ".join(all_retained_sentences)
 
     return verified_answer_text, (round(integrity, 3) if integrity is not None else None), verified_details, removed_details
-
-
-def _answer_sentence_fallback_entailment(
-    premise: str,
-    hypothesis: str,
-) -> tuple[EntailmentVerdict, float, str]:
-    """
-    Answer-sentence fallback used ONLY inside verify_answer_sentences when the DeBERTa
-    neural model cannot be loaded (e.g. HF_HUB_OFFLINE=1 without cached weights).
-    Verifies that:
-      1. Every number in hypothesis exists verbatim in premise.
-      2. No directional conflict exists.
-      3. Significant content-word overlap (>= 50%) exists with the cited premise.
-    Note: _heuristic_entailment (for atomic claims) still strictly returns NEUTRAL.
-    """
-    verdict, conf, reason = _heuristic_entailment(premise, hypothesis, premise)
-    if verdict == EntailmentVerdict.CONTRADICTS:
-        return verdict, conf, reason
-
-    p_lower = premise.lower().replace(",", "")
-    h_lower = hypothesis.lower().replace(",", "")
-    nums_in_h = re.findall(r"\b\d+(?:\.\d+)?(?:x|%|gb|mb|fps|bits?)?\b", h_lower)
-    if nums_in_h and not all(n in p_lower for n in nums_in_h):
-        return EntailmentVerdict.NEUTRAL, 0.40, "Numbers in sentence not supported by premise."
-
-    stop = {"the", "a", "an", "is", "are", "was", "were", "of", "in", "on", "to", "for", "with", "by", "and", "or", "as", "at", "from", "that", "this"}
-    p_words = {w for w in re.findall(r"[a-z0-9]+", p_lower) if w not in stop and len(w) > 2}
-    h_words = [w for w in re.findall(r"[a-z0-9]+", h_lower) if w not in stop and len(w) > 2]
-    if not h_words or not p_words:
-        return EntailmentVerdict.NEUTRAL, 0.50, "Insufficient lexical tokens."
-
-    matched = sum(1 for w in h_words if w in p_words or any(pw.startswith(w[:5]) or w.startswith(pw[:5]) for pw in p_words if len(w) >= 5 and len(pw) >= 5))
-    ratio = matched / len(h_words)
-    if ratio >= 0.38:
-        score = min(0.95, 0.82 + 0.13 * ratio)
-        return EntailmentVerdict.ENTAILS, round(score, 3), f"Lexical/numeric provenance match ({ratio:.0%} token overlap)."
-    return EntailmentVerdict.NEUTRAL, round(ratio, 3), f"Insufficient lexical overlap ({ratio:.0%}) with cited premise."

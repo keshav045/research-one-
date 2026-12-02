@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel as _PydanticBaseModel, Field
 
@@ -146,12 +146,24 @@ class ObjectiveCoverage(BaseModel):
     full_text_papers_count: int = 0
     abstract_only_papers_count: int = 0
     passages_count: int = 0
+    indexed_passages_count: int = 0
+    candidate_claims_count: int = 0
+    rejected_claims_count: int = 0
     verified_claims_count: int = 0
     full_text_verified_count: int = 0
     abstract_verified_count: int = 0
     status: str = "MISSING"  # "COVERED" | "ABSTRACT_ONLY" | "MISSING"
     anchor_paper_id: Optional[str] = None
     gap_reason: Optional[str] = None
+    dimensions: dict[str, "DimensionCoverage"] = Field(default_factory=dict)
+    evidence_ids: list[str] = Field(default_factory=list)
+    published_claims_count: Optional[int] = None
+
+
+class DimensionCoverage(BaseModel):
+    status: Literal["supported", "partial", "missing"] = "missing"
+    supporting_evidence_ids: list[str] = Field(default_factory=list)
+    partial_evidence_ids: list[str] = Field(default_factory=list)
 
 
 class EvidenceRecord(BaseModel):
@@ -174,9 +186,13 @@ class EvidenceRecord(BaseModel):
     baseline: Optional[str] = None
     direction: Optional[str] = None
     nli_label: str = "neutral"
-    entailment_score: float = 0.0
+    entailment_score: Optional[float] = None
+    nli_confidence: Optional[float] = None
     numerical_check: str = "not_applicable"  # "passed" | "failed" | "not_applicable"
     verdict: str = "unsupported"  # "verified" | "partially_supported" | "unsupported" | "contradicted"
+    support_type: Optional[Literal["semantic", "quote"]] = None
+    section: Optional[str] = None
+    dimensions: dict[str, Literal["supported", "partial"]] = Field(default_factory=dict)
 
 
 class Passage(BaseModel):
@@ -327,6 +343,7 @@ class Citation(BaseModel):
     source_type: str = "full_text"
     document_hash: Optional[str] = None
     offsets: Optional[tuple[int, int]] = None
+    support_type: Optional[Literal["semantic", "quote"]] = None
 
 
 # ─── Report & Post-Generation Audit ───────────────────────────────────────────
@@ -394,6 +411,12 @@ class AuditResult(BaseModel):
     contradicted_claims_count: int = 0
     rejected_claims_count: int = 0
     direct_quotes_count: int = 0
+    semantic_claims_count: int = 0
+    structured_claims_count: int = 0
+    citation_links_count: int = 0
+    resolvable_citation_links_count: int = 0
+    supporting_citation_links_count: int = 0
+    published_evidence_ids: list[str] = Field(default_factory=list)
     nonfactual_framing_count: int = 0
     missing_citation_ids: list[str] = Field(default_factory=list)
     stale_citation_ids: list[str] = Field(default_factory=list)
@@ -471,6 +494,8 @@ class ResearchReport(BaseModel):
     abstract_claim_share: Optional[float] = None
     audit_frozen: bool = False
     anchor_by_objective: dict[str, str] = Field(default_factory=dict)
+    objective_coverage: dict[str, ObjectiveCoverage] = Field(default_factory=dict)
+    audit_snapshot: Optional[AuditResult] = None
 
 
 # ─── Research Investigation ───────────────────────────────────────────────────

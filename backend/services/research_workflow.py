@@ -941,9 +941,7 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
         job.uncited_sentences = metrics.uncitedSentences  # persist uncited sentence count
         # B7: Post-Generation Audit & Validation Gate — only on substantive reports with findings.
         from .report_validator import audit_final_report, freeze_audited_report, repair_final_report, validate_report
-        has_findings_content = bool(report.findings and any(
-            s.paragraphs for s in report.findings
-        ))
+        has_findings_content = bool(report.method_comparison or any(s.paragraphs for s in report.findings))
         if has_findings_content:
             max_rep = int(getattr(settings, "MAX_REPAIRS", 2) or 0)
             rep_idx = 0
@@ -1069,7 +1067,11 @@ def job_to_investigation(job: ResearchJob) -> ResearchInvestigation:
         for k, v in (debug_blob.get("coverage_by_objective") or {}).items()
         if isinstance(v, dict)
     }
-    audit_obj = AuditResult(**debug_blob["post_audit"]) if isinstance(debug_blob.get("post_audit"), dict) else None
+    audit_obj = report.audit_snapshot if report and report.audit_snapshot else (
+        AuditResult(**debug_blob["post_audit"]) if isinstance(debug_blob.get("post_audit"), dict) else None
+    )
+    if report and report.objective_coverage:
+        cov_objs = report.objective_coverage
     manifest_obj = RunManifest(**debug_blob["manifest"]) if isinstance(debug_blob.get("manifest"), dict) else None
 
     # Honest Research Confidence metric (Requirement 1 & 6)

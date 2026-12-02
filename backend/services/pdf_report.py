@@ -108,13 +108,14 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
 
     # Header Card on Page 1 — wrap complete question without clipping (E12)
     q_lines = _pdf_wrap(_pdf_safe(f"Research Question: {inv.question}"), content_w - 32.0, 9.0) or [_pdf_safe(inv.question)]
-    integrity_disp = (
+    snapshot = inv.report.audit_snapshot if inv.report else None
+    integrity_disp = snapshot.integrity_display if snapshot else (
         inv.citation_integrity_display
         if (getattr(inv, "integrity_denominator", 0) > 0 or (inv.citation_integrity == 0.0 and getattr(inv, "citation_integrity_display", "N/A") != "N/A"))
         else (f"{inv.citation_integrity}%" if inv.citation_integrity > 0 else getattr(inv, "citation_integrity_display", "N/A"))
     )
-    ft_share = getattr(inv, "full_text_claim_share", None)
-    ab_share = getattr(inv, "abstract_claim_share", None)
+    ft_share = snapshot.full_text_claim_share if snapshot else inv.full_text_claim_share
+    ab_share = snapshot.abstract_claim_share if snapshot else inv.abstract_claim_share
     prov_suffix = f"   |   Full-Text Share: {ft_share:.0%} / Abstract: {ab_share:.0%}" if (ft_share is not None and ab_share is not None) else ""
 
     created_str = inv.createdAt[:10] if inv.createdAt else datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -192,12 +193,15 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
     def render_paragraph(text: str, *, preserve_source_quote: bool = False):
         """Draw each wrapped line exactly ONCE (never inside a per-word loop)."""
         nonlocal current_page, y_cursor
-        text = _pdf_safe(text)
         # Never print a [N] that has no entry in the reference list.
         if not preserve_source_quote:
             n_refs = len(rep.references or [])
-            text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if 1 <= int(m.group(1)) <= n_refs else "", text)
-            text = re.sub(r"[ \t]+([.,;:])", r"\1", text)
+            parts = re.split(r"(“[^”]*”)", text)
+            for index in range(0, len(parts), 2):
+                parts[index] = re.sub(r"\[(\d+)\]", lambda m: m[0] if 1 <= int(m[1]) <= n_refs else "", parts[index])
+                parts[index] = re.sub(r"[ \t]+([.,;:])", r"\1", parts[index])
+            text = "".join(parts)
+        text = _pdf_safe(text)
         if not text.strip():
             return
         size, leading = 9.0, 12.5
@@ -218,6 +222,20 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         render_paragraph(rep.executiveSummary)
     if rep.research_coverage:
         render_paragraph(rep.research_coverage)
+    if snapshot:
+        render_paragraph(
+            f"Final audit accepted {snapshot.semantic_claims_count} supported statements, {snapshot.direct_quotes_count} literal quotations, "
+            f"and {snapshot.structured_claims_count} cited data entries."
+        )
+
+    if any(cov.dimensions for cov in rep.objective_coverage.values()):
+        from .evidence import DIMENSION_LABELS
+
+        render_heading("Required Evidence Coverage")
+        for cov in rep.objective_coverage.values():
+            if cov.dimensions:
+                entries = [f"{DIMENSION_LABELS.get(name, name)} — {value.status}" for name, value in cov.dimensions.items()]
+                render_paragraph(f"{cov.label}: " + ", ".join(entries))
 
     if rep.methodology:
         render_heading("Methodology")
@@ -274,10 +292,15 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         render_heading("Evidence-Backed Method Comparison")
         for mrow in rep.method_comparison:
             render_heading(mrow.method, level=2)
+            anchor_id = rep.anchor_by_objective.get(mrow.objective_id)
+            if anchor_id:
+                anchor = next((p for p in [*rep.references, *rep.sources_consulted] if (p.canonical_id or p.id) == anchor_id), None)
+                if anchor:
+                    render_paragraph(f"Selected source — {anchor.title}")
             parts = (
                 ("Mechanism", mrow.mechanism), ("Reported performance", mrow.reported_result),
                 ("External tools", mrow.external_tools), ("Failure modes", mrow.failure_modes),
-                ("Benchmark", mrow.benchmark), ("Experimental conditions", mrow.experimental_conditions),
+                ("Benchmarks in evidence", mrow.benchmark), ("Experimental conditions", mrow.experimental_conditions),
             )
             shown = False
             for label, value in parts:
