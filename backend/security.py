@@ -198,6 +198,12 @@ ACADEMIC_SCHOLARLY_KEYWORDS = {
     "crispr", "cas9", "genome", "genomics", "gene", "genes", "dna", "rna", "protein", "proteins",
     "mutation", "mutations", "clinical", "efficacy", "pathway", "therapy", "cellular", "receptor",
     "biology", "biological", "biomedical", "pharmacology", "immunology", "quantum", "thermodynamics",
+    "trial", "trials", "cohort", "cohorts", "outpatient", "inpatient", "pediatric", "adult",
+    "remission", "dosage", "placebo", "randomized", "endpoint", "biomarker",
+    "runtime", "latency", "throughput", "perplexity", "energy", "kwh", "joules", "flops",
+    "table", "tables", "appendix", "metric", "metrics", "split", "splits", "benchmarking",
+    "fuzzing", "theorem", "theorems", "consensus", "byzantine", "watermark", "quantization",
+    "distillation", "alignment", "ablation", "baseline", "baselines", "study", "paper", "report",
     "relativity", "particle", "gravity", "semiconductor", "spectroscopy", "superconductor",
     "differential equation", "linear algebra", "eigenvalue", "eigenvalues", "manifold", "topology",
     # Social Sciences & Economics
@@ -209,7 +215,15 @@ ACADEMIC_SCHOLARLY_KEYWORDS = {
 INQUIRY_VERBS_PATTERN = (
     r"^(?:what|which|how|why|who|whom|whose|is|are|was|were|do|does|did|can|could|should|would|"
     r"compare|comparing|contrast|explain|evaluate|analyze|investigate|review|survey|synthesize|"
-    r"discuss|summarize|examine|assess|describe|empirical|benchmark|benchmarks|overview|advances|study|studies)\b"
+    r"discuss|summarize|examine|assess|describe|give|find|identify|determine|calculate|list|report|"
+    r"empirical|benchmark|benchmarks|overview|advances|study|studies)\b"
+)
+
+_PREAMBLE_INQUIRY_PATTERN = re.compile(
+    r"^(?:in|from|using|according\s+to|for|within|under)\b[^,.?!\n]{2,100},\s*"
+    r"(?:what|which|how|why|who|does|did|do|can|could|is|are|was|were|compare|contrast|explain|"
+    r"evaluate|analyze|give|find|identify|determine|calculate|list|report)\b",
+    re.IGNORECASE,
 )
 
 MIN_QUESTION_LENGTH = 10
@@ -235,9 +249,12 @@ def check_academic_scope(query: str) -> tuple[bool, Optional[str]]:
             )
 
     # 2. Rejection of narrative blocks: multiple declarative sentences with no inquiry starter and no question mark
-    sentences = [s.strip() for s in re.split(r"[\.\n]+", q_clean) if s.strip()]
+    sentences = [s.strip() for s in re.split(r"(?<!\d)\.+(?!\d)|\n+", q_clean) if s.strip()]
     has_qmark = "?" in q_clean
-    starts_inquiry = bool(re.match(INQUIRY_VERBS_PATTERN, q_clean, re.IGNORECASE))
+    starts_inquiry = bool(
+        re.match(INQUIRY_VERBS_PATTERN, q_clean, re.IGNORECASE)
+        or _PREAMBLE_INQUIRY_PATTERN.match(q_clean)
+    )
 
     if len(sentences) >= 2 and not has_qmark and not starts_inquiry:
         return (
@@ -267,13 +284,17 @@ def check_academic_scope(query: str) -> tuple[bool, Optional[str]]:
         if " " in keyword and re.search(rf"\b{re.escape(keyword)}\b", q_lower)
     )
 
-    # 5. Check for structural academic inquiry patterns
+    # 5. Check for structural academic inquiry patterns (domain-agnostic scholarly form)
     has_scholarly_structure = bool(
         re.search(
-            r"\b(?:which paper|what paper|who (?:introduced|proposed|discovered)|"
-            r"compare\s+.*?\s+and|difference between\s+.*?\s+and|"
-            r"what is the mechanism of|how does\s+.*?\s+(?:work|operate|reduce|improve|scale)|"
-            r"what are the limitations of|state of the art in|findings on|evidence for)\b",
+            r"\b(?:which paper|what paper|in (?:paper|study|trial)\b|does (?:paper|study|trial)\b|"
+            r"who (?:introduced|proposed|discovered)|report(?:s|ed)?\b.*?\b(?:table|appendix|rate|score|accuracy|f1|runtime|latency|energy|ratio|metric|cost|value)|"
+            r"compare\s+.*?\s+(?:and|vs|versus)|synthesize\b|contrast\b|difference between\s+.*?\s+and|trade-?offs?\b|"
+            r"do(?:es)?\s+.*?\s+(?:agree|conflict|differ|disagree|improve|reduce|increase|outperform|hurt|scale|cause|report|measure|specify|affect|impact)|"
+            r"under\s+what\s+(?:conditions|settings|regimes)|what (?:causes|effects|factors|risks|limitations|mechanisms)\b|"
+            r"what (?:is|are) the (?:mechanism|mechanisms|limitations|failure modes|risks|conditions|causes|effects|findings|trade-offs)\b|"
+            r"how (?:do|does)\s+.*?\s+(?:work|operate|reduce|improve|scale|affect|impact|differ|compare)|"
+            r"state of the art in|findings on|evidence for|cohorts?\b)\b",
             q_lower,
         )
     )

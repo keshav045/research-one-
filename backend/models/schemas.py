@@ -118,6 +118,52 @@ class DiagnosticCounters(BaseModel):
     reconciled: bool = True
 
 
+class RequestedRequirement(BaseModel):
+    """Linked constraint parsed from a user question so downstream stages verify the whole combination."""
+    requirement_id: str
+    objective_id: str = "obj-1"
+    raw_clause: str
+    method: Optional[str] = None
+    dataset: Optional[str] = None
+    metric: Optional[str] = None
+    condition: Optional[str] = None
+    population: Optional[str] = None
+    source_target: Optional[str] = None
+    requires_table: bool = False
+    kind: Literal["metric", "runtime", "table", "comparison", "condition", "general"] = "general"
+
+
+class CandidateTrace(BaseModel):
+    """Candidate retrieval + reranking + fetch telemetry trace per candidate source."""
+    source_id: str
+    title: str = ""
+    provider: str = ""
+    objective_id: str = "obj-1"
+    rank_before_rerank: Optional[int] = None
+    rank_after_rerank: Optional[int] = None
+    score_before: Optional[float] = None
+    score_after: Optional[float] = None
+    kept_in_top_k: bool = True
+    fetch_status: str = "pending"
+    exclusion_reason: Optional[str] = None
+    first_lost_stage: Optional[str] = None
+    provider_issue: Optional[str] = None
+
+
+class MissingRequirementTrace(BaseModel):
+    """End-to-end diagnostic trace explaining why a requested requirement remained partial or missing."""
+    requirement_id: str
+    objective_id: str = "obj-1"
+    description: str
+    status: Literal["satisfied", "verified_absence", "unverified", "missing"] = "missing"
+    earliest_failed_stage: str = "evidence_extraction"
+    evidence_ids_considered: list[str] = Field(default_factory=list)
+    retry_outcome: str = "not_run"
+    terminal_reason: str = ""
+    confidence_basis: Literal["observed", "inferred", "unknown"] = "observed"
+    user_facing_gap: str = ""
+
+
 class ObjectiveSpec(BaseModel):
     """Structured planning objective for query decomposition & coverage gating."""
     objective_id: str
@@ -136,6 +182,8 @@ class ObjectiveSpec(BaseModel):
     overlap_note: str = ""
     required_evidence_count: int = 1
     title_guesses: list[str] = Field(default_factory=list)
+    requirements: list[RequestedRequirement] = Field(default_factory=list)
+    source_targets: list[str] = Field(default_factory=list)
 
 
 class ObjectiveCoverage(BaseModel):
@@ -192,7 +240,26 @@ class EvidenceRecord(BaseModel):
     verdict: str = "unsupported"  # "verified" | "partially_supported" | "unsupported" | "contradicted"
     support_type: Optional[Literal["semantic", "quote"]] = None
     section: Optional[str] = None
+    section_number: Optional[str] = None
     dimensions: dict[str, Literal["supported", "partial"]] = Field(default_factory=dict)
+    method_attribution: Optional[str] = None
+    experimental_condition: Optional[str] = None
+    table_id: Optional[str] = None
+    row_index: Optional[int] = None
+    decimal_convention: Optional[str] = None
+    original_language: Optional[str] = None
+    original_quote: Optional[str] = None
+    verification_checks: Optional[dict[str, Any]] = None
+    table_headers: list[str] = Field(default_factory=list)
+    column_header: Optional[str] = None
+    units: Optional[str] = None
+    footnotes: list[str] = Field(default_factory=list)
+    source_version: Optional[str] = None
+    population: Optional[str] = None
+    reconciliation_status: Optional[Literal["consistent", "conflicting", "superseded", "unverified"]] = None
+    conflict_group_id: Optional[str] = None
+    missing_evidence_kind: Optional[Literal["verified_absence", "unverified_fetch_or_abstract"]] = None
+    requirement_ids: list[str] = Field(default_factory=list)
 
 
 class Passage(BaseModel):
@@ -206,6 +273,7 @@ class Passage(BaseModel):
     char_start: int = 0
     char_end: int = 0
     document_hash: Optional[str] = None
+    section_number: Optional[str] = None
     extraction_warnings: list[str] = Field(default_factory=list)
 
 
@@ -233,6 +301,11 @@ class StageStat(BaseModel):
     in_count: int
     out_count: int
     error: Optional[str] = None
+    attempt_id: Optional[str] = None
+    attempt_number: Optional[int] = None
+    ended_at: Optional[str] = None
+    monotonic_start: Optional[float] = None
+    monotonic_end: Optional[float] = None
 
 
 class JobResult(BaseModel):
@@ -259,6 +332,7 @@ class PaperPassage(BaseModel):
     char_start: int = 0
     char_end: int = 0
     document_hash: Optional[str] = None
+    section_number: Optional[str] = None
     extraction_warnings: list[str] = Field(default_factory=list)
 
 
@@ -292,6 +366,8 @@ class Paper(BaseModel):
     arxiv_id: Optional[str] = None
     semantic_scholar_id: Optional[str] = None
     openalex_id: Optional[str] = None
+    doi_aliases: list[str] = Field(default_factory=list)
+    arxiv_aliases: list[str] = Field(default_factory=list)
     paper_url: Optional[str] = None
     venue: Optional[str] = None
     is_open_access: bool = False
@@ -300,6 +376,7 @@ class Paper(BaseModel):
     evidence_status: str = "PENDING"
     relevance_score: float = 0.0
     relevance_reasons: list[str] = Field(default_factory=list)
+    badgeNumber: Optional[int] = None
 
     @property
     def year(self) -> int:
@@ -344,6 +421,8 @@ class Citation(BaseModel):
     document_hash: Optional[str] = None
     offsets: Optional[tuple[int, int]] = None
     support_type: Optional[Literal["semantic", "quote"]] = None
+    section: Optional[str] = None
+    section_number: Optional[str] = None
 
 
 # ─── Report & Post-Generation Audit ───────────────────────────────────────────
@@ -351,7 +430,8 @@ class Citation(BaseModel):
 
 class ComparisonRow(BaseModel):
     model: str
-    architectureType: str = "Not extracted"
+    architectureType: Optional[str] = None
+    architectureTypeReason: Optional[str] = None
     dataset: str = "Not extracted"
     f1Score: str = "Not extracted"
     mapScore: str = "Not extracted"
@@ -424,6 +504,9 @@ class AuditResult(BaseModel):
     text_hygiene_issues: list[str] = Field(default_factory=list)
     integrity_ratio: Optional[float] = None
     integrity_display: str = "N/A (0/0 audited claims)"
+    citation_support_display: str = "N/A (0/0 audited claims)"
+    answer_completeness_display: str = "Not assessed"
+    unresolved_attribution_count: int = 0
     full_text_claim_share: Optional[float] = None
     abstract_claim_share: Optional[float] = None
     issues: list[str] = Field(default_factory=list)
@@ -450,6 +533,18 @@ class RunManifest(BaseModel):
     budget_seconds: float = 240.0
     budget_exceeded: bool = False
     total_elapsed_ms: int = 0
+    wall_time_ms: Optional[int] = None
+    stage_work_ms: Optional[int] = None
+    stage_attempts: list[dict[str, Any]] = Field(default_factory=list)
+    retry_attempts: list[dict[str, Any]] = Field(default_factory=list)
+    fallback_reason: Optional[str] = None
+    planner_config: dict[str, Any] = Field(default_factory=dict)
+    schema_validation: dict[str, Any] = Field(default_factory=dict)
+    retrieval_trace: list[CandidateTrace] = Field(default_factory=list)
+    missing_requirement_traces: list[MissingRequirementTrace] = Field(default_factory=list)
+    stop_reasons: list[str] = Field(default_factory=list)
+    publication_status: Optional[str] = None
+    publication_path: Optional[str] = None
 
 
 class ReportParagraph(BaseModel):
@@ -496,6 +591,12 @@ class ResearchReport(BaseModel):
     anchor_by_objective: dict[str, str] = Field(default_factory=dict)
     objective_coverage: dict[str, ObjectiveCoverage] = Field(default_factory=dict)
     audit_snapshot: Optional[AuditResult] = None
+    publication_status: Optional[str] = None
+    publication_path: Optional[str] = None
+    stop_reasons: list[str] = Field(default_factory=list)
+    requested_requirements: list[RequestedRequirement] = Field(default_factory=list)
+    missing_requirement_traces: list[MissingRequirementTrace] = Field(default_factory=list)
+    conflicting_findings: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ─── Research Investigation ───────────────────────────────────────────────────

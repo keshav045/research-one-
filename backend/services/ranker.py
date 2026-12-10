@@ -20,7 +20,7 @@ import httpx
 import numpy as np
 
 from ..config import offline_evaluation, settings
-from ..models.schemas import Paper, ResearchDepth
+from ..models.schemas import AcquisitionRecord, CandidateTrace, Paper, ResearchDepth
 from .embeddings import embed_query, embed_texts
 
 logger = logging.getLogger(__name__)
@@ -898,10 +898,34 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             # 3. Abstract (prefer longer, richer text)
             if len(p.abstract or "") > len(existing.abstract or ""):
                 existing.abstract = p.abstract
-            # 4. DOI
+            # 4. DOI & DOI/arXiv aliases (preserve publisher DOI + arXiv proxy DOI + all aliases)
+            def _add_alias(lst: list[str], val: Optional[str]) -> list[str]:
+                if val and val not in lst:
+                    lst.append(val)
+                return lst
+
+            ex_doi_aliases = list(getattr(existing, "doi_aliases", None) or [])
+            if existing.doi:
+                _add_alias(ex_doi_aliases, existing.doi.strip().lower())
+            if p.doi:
+                _add_alias(ex_doi_aliases, p.doi.strip().lower())
+            existing.doi_aliases = ex_doi_aliases
             if not existing.doi and p.doi:
                 existing.doi = p.doi
-            # 5. External IDs
+            elif existing.doi and "10.48550/arxiv." in existing.doi.lower() and doi:
+                # Prefer specific publisher DOI while retaining arXiv DOI in doi_aliases
+                existing.doi = p.doi
+
+            # 5. External IDs & arXiv aliases
+            ex_arxiv_aliases = list(getattr(existing, "arxiv_aliases", None) or [])
+            for raw_arx in (getattr(existing, "arxiv_id", None), aid, _extract_arxiv_version(existing), p_ver):
+                if raw_arx:
+                    clean_a = re.sub(r"v\d+$", "", str(raw_arx).strip(), flags=re.IGNORECASE)
+                    if clean_a:
+                        _add_alias(ex_arxiv_aliases, clean_a)
+                    if str(raw_arx).strip().startswith(("1", "2", "0", "9")) and str(raw_arx).strip() not in ex_arxiv_aliases:
+                        _add_alias(ex_arxiv_aliases, str(raw_arx).strip())
+            existing.arxiv_aliases = ex_arxiv_aliases
             if aid and not getattr(existing, "arxiv_id", None):
                 existing.arxiv_id = aid
             if s2id and not getattr(existing, "semantic_scholar_id", None):
@@ -918,11 +942,17 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             elif p.authors and len(p.authors) > len(existing.authors):
                 existing.authors = p.authors
 
-            # Map all keys of this paper to the canonical record
+            # Map all keys & aliases of this paper to the canonical record
             if doi:
                 key_to_paper[f"doi:{doi}"] = existing
+            for d_al in getattr(existing, "doi_aliases", None) or []:
+                key_to_paper[f"doi:{d_al}"] = existing
             if aid:
                 key_to_paper[f"arxiv:{aid}"] = existing
+            for a_al in getattr(existing, "arxiv_aliases", None) or []:
+                clean_a = re.sub(r"v\d+$", "", a_al.strip(), flags=re.IGNORECASE)
+                if clean_a:
+                    key_to_paper[f"arxiv:{clean_a}"] = existing
             if s2id:
                 key_to_paper[f"s2:{s2id}"] = existing
             if oaid:
@@ -945,10 +975,16 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
         p.canonical_id = canon_id
         p.version = _extract_arxiv_version(p)
         p.provider_urls = _collect_paper_urls(p)
+        if p.doi and p.doi.strip().lower() not in (p.doi_aliases or []):
+            p.doi_aliases = [*(p.doi_aliases or []), p.doi.strip().lower()]
         if aid and not getattr(p, "arxiv_id", None):
             p.arxiv_id = aid
+        if aid and aid not in (p.arxiv_aliases or []):
+            p.arxiv_aliases = [*(p.arxiv_aliases or []), aid]
         if doi:
             key_to_paper[f"doi:{doi}"] = p
+        for d_al in getattr(p, "doi_aliases", None) or []:
+            key_to_paper[f"doi:{d_al}"] = p
         if aid:
             key_to_paper[f"arxiv:{aid}"] = p
         if s2id:
@@ -987,10 +1023,9 @@ def rank_papers(
         return []
 
     # 1. Compute semantic relevance scores (Reranker or Embedding cosine)
-    # Pre-filter large candidate pools to top candidate pool (e.g. 20-24 papers)
-    # using fast lexical overlap and citation signals before running neural cross-encoder.
-    # This prevents running 600+ BERT forward passes on CPU which takes 75+ seconds.
-    max_rerank_candidates = min(max(target_count, 10), 12)
+    # Pre-filter large candidate pools while guaranteeing per-objective candidates reach semantic scoring.
+    base_cap = min(max(target_count, 10), 12)
+    max_rerank_candidates = max(base_cap, min(len(objectives) * 6, 30)) if (objectives and len(objectives) > 1) else base_cap
     if len(cleaned) > max_rerank_candidates:
         _meta_stop = {
             "which", "what", "who", "when", "where", "how", "why", "whose", "whom",
@@ -998,13 +1033,15 @@ def rank_papers(
             "invented", "developed", "created", "architecture", "model", "models", "method",
             "methods", "study", "approach", "work", "key", "idea", "ideas", "main", "findings",
             "from", "with", "that", "this", "these", "those", "have", "were", "been", "does",
+            "compare", "comparing", "across", "limitations", "performance", "citations", "evidence",
+            "required", "treat", "using", "reported", "benchmarks", "attention", "failure", "modes",
         }
         q_tokens = {
-            w for w in re.sub(r"[^\w\s]", "", question.lower()).split()
+            w for w in re.sub(r"[^\w\s-]", " ", question.lower()).split()
             if len(w) > 2 and w not in _meta_stop
         }
         for tg in (title_guesses or []):
-            for w in re.sub(r"[^\w\s]", "", tg.lower()).split():
+            for w in re.sub(r"[^\w\s-]", " ", tg.lower()).split():
                 if len(w) > 2 and w not in _meta_stop:
                     q_tokens.add(w)
         guess_norms = {normalize_paper_title(tg) for tg in (title_guesses or []) if tg}
@@ -1022,15 +1059,34 @@ def rank_papers(
             overlap = sum(1 for w in q_tokens if w in t_lower) * 3.0 + sum(1 for w in q_tokens if w in a_lower) * 0.5
             cites = max(0, getattr(p, "citationCount", 0) or 0)
             if overlap == 0:
-                # Preserve high-citation landmark candidates when surface terminology differs (e.g. word2vec -> vector space)
                 if question_type == "factual_lookup" and cites >= getattr(settings, "ANCHOR_MIN_CITATIONS", 1000):
                     return math.log1p(cites) * 0.5
                 return 0.0
             return overlap + math.log1p(cites)
 
-        cleaned.sort(key=_pre_rank_score, reverse=True)
-        active_for_semantic = cleaned[:max_rerank_candidates]
-        remainder_papers = cleaned[max_rerank_candidates:]
+        # Reserve top objective-specific candidates BEFORE cutting off remainder_papers
+        obj_reserved: list[Paper] = []
+        obj_reserved_keys: set[str] = set()
+        if question_type != "factual_lookup" and objectives and len(objectives) > 1:
+            per_obj_pre = max(3, max_rerank_candidates // len(objectives))
+            for obj in objectives:
+                obj_hits = _rank_for_objective(cleaned, obj)[:per_obj_pre]
+                for hp in obj_hits:
+                    hk = hp.canonical_id or hp.id
+                    if hk not in obj_reserved_keys:
+                        obj_reserved.append(hp)
+                        obj_reserved_keys.add(hk)
+
+        cleaned_sorted = sorted(cleaned, key=_pre_rank_score, reverse=True)
+        active_for_semantic = list(obj_reserved)
+        for p in cleaned_sorted:
+            if len(active_for_semantic) >= max_rerank_candidates:
+                break
+            pk = p.canonical_id or p.id
+            if pk not in obj_reserved_keys:
+                active_for_semantic.append(p)
+                obj_reserved_keys.add(pk)
+        remainder_papers = [p for p in cleaned_sorted if (p.canonical_id or p.id) not in obj_reserved_keys]
     else:
         active_for_semantic = cleaned
         remainder_papers = []
@@ -1118,6 +1174,7 @@ def rank_papers(
         reasons = [
             f"semantic: {sem_score:.3f}",
             f"citations: {cite_score:.3f} ({cites})",
+            f"trace_meta:rank_before={i + 1}|score_before={round(float(sem_score), 4)}",
         ]
         if title_match_bonus > 0:
             reasons.append(f"title_match: {title_match_bonus:.2f}")
@@ -1129,7 +1186,9 @@ def rank_papers(
             "these", "those", "and", "are", "were", "been", "have", "has", "does", "most", "effective",
             "paper", "papers", "introduced", "proposed", "invented", "architecture", "model", "models",
             "method", "methods", "study", "studies", "authors", "author", "problem", "problems", "solve",
-            "compare", "published", "establish", "conclusions", "remain", "uncertain", "key", "idea",
+            "compare", "comparing", "published", "establish", "conclusions", "remain", "uncertain", "key", "idea",
+            "across", "reported", "benchmarks", "benchmark", "attention", "performance", "failure", "modes",
+            "limitations", "citations", "required", "evidence", "treat", "using", "results", "tools",
         })
         question_terms = [t for t in re.sub(r"[^a-zA-Z0-9\s-]", " ", question.lower()).split() if len(t) > 2 and t not in stop_words]
         if question_terms:
@@ -1138,9 +1197,31 @@ def rank_papers(
                 final_score = min(1.0, final_score + 0.10)
                 reasons.append(f"topic_term_bonus: +0.10 ({len(matched_terms)}/{len(question_terms)})")
             elif len(matched_terms) == 0 and title_match_bonus == 0.0:
-                # Off-topic paper with zero core question terms (e.g. LeCun 1998 on a Transformer query)
+                # Off-topic paper with zero core question terms (e.g. LeCun 1998 or unrelated high-citation paper)
                 final_score *= 0.25
                 reasons.append("zero_topic_overlap_penalty: -75%")
+
+        # General biomedical / genomics off-topic domain guard when question is non-biomedical
+        _biomed_query_terms = (
+            "gene", "genom", "rna-seq", "rnaseq", "deseq", "transcriptom", "proteom", "biolog",
+            "clinical", "patient", "medical", "cancer", "tumor", "protein", "dna", "cell", "crispr",
+            "drug", "disease", "diagnosis", "systematic review", "prisma", "epidemiol",
+        )
+        _biomed_paper_markers = (
+            "deseq2", "rna-seq", "differential gene expression", "fold change and dispersion",
+            "transcriptome", "genomic", "genome-wide", "clinical trial", "patients",
+            "oncology", "carcinoma", "prisma", "cohort study", "biopsy", "pathogen",
+        )
+        q_low_full = question.lower()
+        is_biomed_q = any(bt in q_low_full for bt in _biomed_query_terms)
+        if not is_biomed_q and any(bm in paper_text for bm in _biomed_paper_markers):
+            # Only exclude if paper doesn't directly match a named objective subject
+            obj_match_any = any(
+                _score_paper_for_objective(p, o)[0][0] > 0 for o in (objectives or [])
+            ) if objectives else False
+            if not obj_match_any:
+                final_score *= 0.05
+                reasons.append("off_topic_domain_mismatch:biomolecular_or_clinical")
 
         # Specific off-topic filter only when user specifically investigates LLM inference/serving
         is_llm_inference_q = any(k in question.lower() for k in ["llm", "large language model"]) and any(k in question.lower() for k in ["inference", "serving", "latency", "throughput", "kv cache", "quantization", "pruning", "memory"])
@@ -1170,6 +1251,10 @@ def rank_papers(
     # Sort descending by score
     scored_papers.sort(key=lambda x: x[0], reverse=True)
     ranked_pool = [p for _, p in scored_papers]
+    for after_rank, rp in enumerate(ranked_pool, start=1):
+        rp_reasons = list(getattr(rp, "relevance_reasons", None) or [])
+        rp_reasons = [r if not r.startswith("trace_meta:") else f"{r}|rank_after={after_rank}" for r in rp_reasons]
+        rp.relevance_reasons = rp_reasons
 
     min_relevance = getattr(settings, "MIN_PAPER_RELEVANCE", 0.40)
 
@@ -1241,40 +1326,29 @@ def rank_papers(
         ranked = final_ranked
     else:
         # Filter papers with minimum relevance threshold, but backfill up to target_count
-        # Tag above-threshold papers as primary evidence; below-threshold as background context.
-        BACKFILL_FLOOR = max(0.30, min_relevance * 0.70)  # Never backfill below 30% relevance
-        relevant_pool = [p for p in ranked_pool if getattr(p, "relevance_score", 0.0) >= min_relevance]
+        # Exclude severe off-topic domain mismatches from primary & backfill pools whenever relevant papers exist.
+        BACKFILL_FLOOR = max(0.30, min_relevance * 0.70)
+        def _is_off_topic_excluded(p: Paper) -> bool:
+            return any(r.startswith("off_topic_domain_mismatch") or r.startswith("off_topic_penalty") for r in (getattr(p, "relevance_reasons", None) or []))
+
+        relevant_pool = [p for p in ranked_pool if getattr(p, "relevance_score", 0.0) >= min_relevance and not _is_off_topic_excluded(p)]
         for p in relevant_pool:
             p.is_background = False
         if len(relevant_pool) >= target_count:
             ranked = relevant_pool[:target_count]
         else:
-            # Backfill from ranked_pool so candidate papers are not starved when few pass strict cutoff
-            q_tokens_set = {w for w in re.sub(r"[^\w\s]", "", question.lower()).split() if len(w) > 3}
             ranked = list(relevant_pool)
             seen_ids = {p.id for p in ranked}
             for p in ranked_pool:
                 if len(ranked) >= target_count:
                     break
-                if p.id not in seen_ids:
-                    paper_text = (p.title + " " + (p.abstract or "")).lower()
-                    has_q_overlap = any(w in paper_text for w in q_tokens_set) if q_tokens_set else True
-                    rel = getattr(p, "relevance_score", 0.0)
-                    # Enforce hard floor: never backfill papers with negligible relevance + no keyword overlap
-                    if rel < BACKFILL_FLOOR and not has_q_overlap:
-                        logger.debug(
-                            "[Ranker] Excluded from backfill (score=%.3f, no q-overlap): '%s'",
-                            rel, p.title[:60],
-                        )
-                        continue
-                    # Mark as background context so synthesis can label it correctly
+                if p.id not in seen_ids and not _is_off_topic_excluded(p):
                     p.is_background = True
                     ranked.append(p)
                     seen_ids.add(p.id)
 
-            # If still empty after backfill, safely use top candidates from pool
             if not ranked:
-                ranked = list(ranked_pool[:target_count])
+                ranked = [p for p in ranked_pool if not _is_off_topic_excluded(p)][:target_count] or list(ranked_pool[:target_count])
                 for p in ranked:
                     p.is_background = True  # type: ignore[attr-defined]
 
@@ -1293,13 +1367,35 @@ def rank_papers(
 
     if question_type != "factual_lookup" and objectives and len(objectives) > 1:
         reserved: dict[str, Paper] = {}
+        per_obj_ranked: list[list[Paper]] = []
         for obj in objectives:
             matches = _rank_for_objective(ranked_pool, obj)
+            per_obj_ranked.append(matches)
             if matches:
                 paper = matches[0]
                 paper.is_background = False
                 reserved[paper.id] = paper
-        reserved.update((p.id, p) for p in ranked)
+        # Fill remaining budget round-robin with secondary objective matches (including comparative studies / shared baselines)
+        round_idx = 1
+        while len(reserved) < target_count:
+            added = False
+            for matches in per_obj_ranked:
+                if round_idx < len(matches):
+                    cand = matches[round_idx]
+                    if cand.id not in reserved:
+                        cand.is_background = False
+                        reserved[cand.id] = cand
+                        added = True
+                        if len(reserved) >= target_count:
+                            break
+            if not added:
+                break
+            round_idx += 1
+        for p in ranked:
+            if len(reserved) >= target_count:
+                break
+            if p.id not in reserved and not any(r.startswith("off_topic_domain_mismatch") for r in (getattr(p, "relevance_reasons", None) or [])):
+                reserved[p.id] = p
         ranked = list(reserved.values())[:target_count]
 
     if not ranked:
@@ -1315,27 +1411,283 @@ def rank_papers(
     return ranked
 
 
-def _rank_for_objective(papers: list[Paper], objective: Any) -> list[Paper]:
+def build_retrieval_trace(
+    candidates: list[Paper],
+    ranked: list[Paper],
+    acq_records: Optional[list[AcquisitionRecord]] = None,
+    source_status: Optional[dict[str, str]] = None,
+    provider_telemetry: Optional[dict[str, dict[str, Any]]] = None,
+) -> list[CandidateTrace]:
+    """Build per-candidate + per-provider trace records distinguishing ranking cutoffs from provider timeouts/rate limits."""
+    traces: list[CandidateTrace] = []
+    ranked_by_key: dict[str, int] = {}
+    ranked_id_by_key: dict[str, str] = {}
+    for pos, rp in enumerate(ranked, start=1):
+        key = normalize_paper_title(rp.title) or rp.id
+        ranked_by_key[key] = pos
+        ranked_id_by_key[key] = rp.id
+
+    acq_by_id: dict[str, AcquisitionRecord] = {}
+    for rec in acq_records or []:
+        acq_by_id[rec.paper_id] = rec
+
+    scored_pool = sorted(candidates, key=lambda c: getattr(c, "relevance_score", 0.0), reverse=True)
+    after_pos_by_key: dict[str, int] = {}
+    for after_idx, sp in enumerate(scored_pool, start=1):
+        k = normalize_paper_title(sp.title) or sp.id
+        after_pos_by_key.setdefault(k, after_idx)
+
+    seen_keys: set[str] = set()
+    for before_idx, cand in enumerate(candidates, start=1):
+        key = normalize_paper_title(cand.title) or cand.id
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        rank_before = before_idx
+        score_before: Optional[float] = None
+        rank_after = after_pos_by_key.get(key)
+        off_topic = False
+        for reason in (getattr(cand, "relevance_reasons", None) or []):
+            if reason.startswith("trace_meta:"):
+                for part in reason[len("trace_meta:"):].split("|"):
+                    if part.startswith("rank_before="):
+                        try:
+                            rank_before = int(part.split("=", 1)[1])
+                        except ValueError:
+                            pass
+                    elif part.startswith("score_before="):
+                        try:
+                            score_before = float(part.split("=", 1)[1])
+                        except ValueError:
+                            pass
+                    elif part.startswith("rank_after="):
+                        try:
+                            rank_after = int(part.split("=", 1)[1])
+                        except ValueError:
+                            pass
+            elif reason.startswith("off_topic"):
+                off_topic = True
+
+        kept = key in ranked_by_key
+        assigned_id = ranked_id_by_key.get(key, cand.id)
+        rec = acq_by_id.get(assigned_id) or acq_by_id.get(cand.id)
+        fetch_status = rec.status if rec else ("pending" if kept else "not_attempted")
+        exclusion_reason: Optional[str] = None
+        first_lost_stage: Optional[str] = None
+
+        if not kept:
+            if off_topic:
+                exclusion_reason = "off_topic_domain_mismatch"
+                first_lost_stage = "ranking_filter"
+            else:
+                exclusion_reason = f"dropped_after_rerank_cutoff (rank_after={rank_after})"
+                first_lost_stage = "ranking_cutoff"
+        elif rec and rec.status == "failed":
+            exclusion_reason = rec.error_code or "pdf_and_abstract_fetch_failed"
+            first_lost_stage = "pdf_fetch"
+        elif rec and rec.status == "abstract_only":
+            exclusion_reason = rec.error_code or "full_text_unavailable_abstract_only"
+
+        prov = cand.source or "unknown"
+        prov_issue: Optional[str] = None
+        if source_status and prov in source_status and source_status[prov] in ("TIMEOUT", "RATE_LIMITED", "ERROR"):
+            prov_issue = source_status[prov]
+
+        traces.append(CandidateTrace(
+            source_id=assigned_id or cand.id,
+            title=cand.title[:140],
+            provider=prov,
+            rank_before_rerank=rank_before,
+            rank_after_rerank=rank_after,
+            score_before=score_before,
+            score_after=getattr(cand, "relevance_score", None),
+            kept_in_top_k=kept,
+            fetch_status=fetch_status,
+            exclusion_reason=exclusion_reason,
+            first_lost_stage=first_lost_stage,
+            provider_issue=prov_issue,
+        ))
+
+    # Emit explicit provider-level traces when provider timeouts or rate limits occurred
+    for prov, st in (source_status or {}).items():
+        stats = (provider_telemetry or {}).get(prov, {})
+        timeouts = int(stats.get("timeouts", 0) or 0)
+        rate_limited = int(stats.get("rate_limited", 0) or 0)
+        if st == "TIMEOUT" or timeouts > 0:
+            traces.append(CandidateTrace(
+                source_id=f"provider:{prov}",
+                title=f"Provider {prov}",
+                provider=prov,
+                kept_in_top_k=False,
+                fetch_status="provider_timeout",
+                exclusion_reason=f"{prov} timed out ({timeouts} timeout(s)); not a ranking cutoff",
+                first_lost_stage="provider_timeout",
+                provider_issue="TIMEOUT",
+            ))
+        elif st == "RATE_LIMITED" or rate_limited > 0:
+            traces.append(CandidateTrace(
+                source_id=f"provider:{prov}",
+                title=f"Provider {prov}",
+                provider=prov,
+                kept_in_top_k=False,
+                fetch_status="rate_limited",
+                exclusion_reason=f"{prov} rate-limited ({rate_limited} event(s)); not a ranking cutoff",
+                first_lost_stage="provider_rate_limit",
+                provider_issue="RATE_LIMITED",
+            ))
+        elif st == "ERROR":
+            traces.append(CandidateTrace(
+                source_id=f"provider:{prov}",
+                title=f"Provider {prov}",
+                provider=prov,
+                kept_in_top_k=False,
+                fetch_status="provider_error",
+                exclusion_reason=f"{prov} returned errors",
+                first_lost_stage="provider_fetch",
+                provider_issue="ERROR",
+            ))
+
+    return traces
+
+
+def _matches_acronym_in_title(acronym: str, title: str) -> bool:
+    """Check if an acronym (e.g. CRAG, RAG) matches contiguous word initials in paper title."""
+    ac = re.sub(r"[^a-z]", "", acronym.lower())
+    if len(ac) < 3 or len(ac) > 8:
+        return False
+    prefix = re.split(r":|\s-\s|\s-", title or "")[0]
+    words = [w for w in re.findall(r"[A-Za-z]+", prefix) if w.lower() not in {"of", "for", "and", "in", "the", "a", "an", "with", "to", "via", "on"}]
+    if len(words) < len(ac):
+        return False
+    initials = "".join(w[0].lower() for w in words[:len(ac)])
+    return initials == ac
+
+
+def _score_paper_for_objective(paper: Paper, objective: Any) -> tuple[tuple[int, int, int, float, int], str]:
+    """
+    Score a candidate paper for a specific objective and return (sort_key, selection_reason).
+    Tier 4: exact title_guess match or candidate explicitly introduces the named subject/method.
+    Tier 3: candidate title names the subject (without primarily introducing a different method).
+    Tier 2: comparative study / shared baseline covering multiple subjects in abstract/title.
+    Tier 1: partial subject token match in abstract.
+    """
     from .query_planner import META_WORDS, STOP_WORDS
 
     obj = objective if isinstance(objective, dict) else objective.model_dump()
-    titles = {normalize_paper_title(title) for title in obj.get("title_guesses", [])}
-    label = re.sub(r"\([^()]*\)", "", obj.get("label", ""))
-    generic = META_WORDS | STOP_WORDS | {"large", "language", "llm", "llms", "prompting", "technique"}
+    titles = {normalize_paper_title(title) for title in obj.get("title_guesses", []) if title}
+    raw_label = str(obj.get("label", "") or "")
+    label_no_parens = re.sub(r"\([^()]*\)", "", raw_label).strip()
+    paren_acronyms = [p.strip() for p in re.findall(r"\(([^()]+)\)", raw_label) if 2 <= len(p.strip()) <= 16]
+    generic = META_WORDS | STOP_WORDS | {"large", "language", "llm", "llms", "prompting", "technique", "using", "index", "retrieval"}
 
     def terms(text: str) -> set[str]:
         return {token for token in re.findall(r"[a-z0-9]+", text.lower()) if len(token) > 2 and token not in generic}
 
-    label_terms = terms(label) or terms(obj.get("query", ""))
+    label_terms = terms(label_no_parens) or terms(obj.get("query", ""))
+    # Keep short uppercase acronyms (e.g., RAG, CoT) or alphanumeric tokens (BM25) as exact phrases
+    exact_phrases = [
+        p.strip() for p in [label_no_parens, *paren_acronyms]
+        if p and len(p.strip()) >= 2
+    ]
+    # Also extract short distinctive uppercase/alnum method tokens like BM25, RAG, CRAG, FAISS
+    method_tokens = [
+        tok for tok in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", raw_label)
+        if (tok.isupper() or "-" in tok or any(c.isdigit() for c in tok)) and len(tok) >= 2 and tok.lower() not in STOP_WORDS
+    ]
+
+    p_title = paper.title or ""
+    p_abs = paper.abstract or ""
+    p_title_low = p_title.lower()
+    p_abs_low = p_abs.lower()
+    p_title_prefix = re.split(r":|\s-\s|\s-", p_title_low)[0].strip()
+
+    if normalize_paper_title(p_title) in titles:
+        return (4, 1, 1, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"exact_title_guess:{raw_label}"
+
+    # Check exact method token boundary match (hyphen-safe: 'self-rag' does not match 'rag' or 'instructrag')
+    def _has_exact_method_token(haystack: str, tok: str) -> bool:
+        t_low = tok.lower().strip()
+        if not t_low:
+            return False
+        pat = re.compile(rf"(?<![a-z0-9\-]){re.escape(t_low)}(?![a-z0-9\-])")
+        return bool(pat.search(haystack))
+
+    # Check if paper title starts with a different competing *RAG / named system before ':'
+    title_starts_subject = any(
+        _has_exact_method_token(p_title_prefix, mt) or _matches_acronym_in_title(mt, p_title)
+        for mt in (method_tokens or exact_phrases)
+    )
+    intro_in_abstract = any(
+        re.search(
+            rf"\b(?:we|this\s+(?:paper|work|study)|authors?)\s+(?:propose|introduce|present|develop|design)\b[^.?!]{{0,65}}(?<![a-z0-9\-]){re.escape(mt.lower())}(?![a-z0-9\-])",
+            p_abs_low,
+        )
+        or (
+            _matches_acronym_in_title(mt, p_title)
+            and re.search(rf"\(\s*{re.escape(mt.lower())}\s*\)", p_abs_low)
+        )
+        for mt in (method_tokens or exact_phrases)
+        if len(mt) >= 2
+    )
+
+    is_benchmark_or_survey = bool(
+        re.search(r"\b(?:benchmark|dataset|corpus|suite|survey|overview|review)\b", p_title_low)
+    ) and not any(k in raw_label.lower() for k in ("benchmark", "dataset", "survey"))
+
+    if not is_benchmark_or_survey and title_starts_subject and (intro_in_abstract or len(p_title_prefix.split()) <= 5):
+        return (4, 1, 1, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"introduces_named_method:{raw_label}"
+
+    if not is_benchmark_or_survey and intro_in_abstract:
+        return (4, 1, 0, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"introduces_named_method:{raw_label}"
+
+    title_terms = terms(p_title)
+    abs_terms = terms(p_abs)
+
+    # Exact hyphenated/acronym token match in title or abstract
+    exact_tok_in_title = any(_has_exact_method_token(p_title_low, mt) for mt in method_tokens)
+    exact_tok_in_abs = any(_has_exact_method_token(p_abs_low, mt) for mt in method_tokens)
+    in_title = exact_tok_in_title or bool(label_terms and label_terms <= title_terms)
+    in_abstract = exact_tok_in_abs or bool(label_terms and label_terms <= abs_terms)
+
+    # Guard: prevent single-token 'RAG' or 'Self-RAG' from accidentally matching 'InstructRAG' when 'InstructRAG' isn't the objective
+    if method_tokens and not in_title and not in_abstract:
+        return (0, 0, 0, 0.0, 0), ""
+
+    if in_title:
+        return (3, 1, 1 if intro_in_abstract else 0, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"title_subject_match:{raw_label}"
+
+    if in_abstract:
+        # Distinguish comparative/shared-baseline studies from passing mentions
+        is_comparative = bool(re.search(r"\b(?:compar\w*|versus|\bvs\.?\b|outperform\w*|baseline|hybrid)\b", p_abs_low))
+        tier = 2 if is_comparative else 1
+        reason = f"comparative_or_baseline_match:{raw_label}" if is_comparative else f"abstract_subject_match:{raw_label}"
+        return (tier, 0, 0, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), reason
+
+    # Partial token match only when >= 2 core label terms match (handles multi-word phrases like 'dense retrieval using a FAISS index')
+    if len(label_terms) >= 2:
+        overlap_cnt = len(label_terms & (title_terms | abs_terms))
+        if overlap_cnt >= 2 or any(_has_exact_method_token(p_title_low + " " + p_abs_low, mt) for mt in method_tokens):
+            return (1, int(bool(label_terms & title_terms)), overlap_cnt, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"partial_subject_match:{raw_label}"
+
+    return (0, 0, 0, 0.0, 0), ""
+
+
+def _rank_for_objective(papers: list[Paper], objective: Any) -> list[Paper]:
     scored = []
     for paper in papers:
-        title_terms = terms(paper.title)
-        exact = normalize_paper_title(paper.title) in titles
-        in_title = bool(label_terms and label_terms <= title_terms)
-        in_abstract = bool(label_terms and label_terms <= terms(paper.abstract or ""))
-        if exact or in_title or in_abstract:
-            scored.append(((exact, in_title, paper.relevance_score or 0.0, paper.citationCount or 0), paper))
-    return [paper for _, paper in sorted(scored, key=lambda entry: entry[0], reverse=True)]
+        sort_key, reason = _score_paper_for_objective(paper, objective)
+        if sort_key[0] > 0:
+            scored.append((sort_key, reason, paper))
+    scored.sort(key=lambda entry: entry[0], reverse=True)
+    ranked_out: list[Paper] = []
+    for _, reason, paper in scored:
+        reasons = list(getattr(paper, "relevance_reasons", None) or [])
+        if reason and reason not in reasons:
+            reasons.append(reason)
+            paper.relevance_reasons = reasons
+        ranked_out.append(paper)
+    return ranked_out
 
 
 def select_anchors_by_objective(
@@ -1344,20 +1696,35 @@ def select_anchors_by_objective(
     per_objective_quota: int = 4,
 ) -> tuple[dict[str, Optional[Paper]], dict[str, dict[str, Any]]]:
     """
-    Assign papers to objectives via lexical + relevance scoring and select a dedicated
-    anchor paper per objective without allowing a single topic to crowd out others.
-    Returns (anchor_by_objective, coverage_hints).
+    Assign papers to objectives via per-objective method-introducer and comparative scoring,
+    retaining selection reasons and allowing comparative/baseline papers to support multiple methods
+    without allowing one unrelated paper to crowd out method-introducing candidates.
     """
     anchor_by_objective: dict[str, Optional[Paper]] = {}
     coverage_hints: dict[str, dict[str, Any]] = {}
     if not papers or not objectives:
         return anchor_by_objective, coverage_hints
 
+    assigned_counts: dict[str, int] = {}
+    scored_by_obj: dict[str, list[tuple[tuple[int, int, int, float, int], str, Paper]]] = {}
+    for obj in objectives:
+        obj_id = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", "obj-1")
+        hits = []
+        for p in papers:
+            sk, reason = _score_paper_for_objective(p, obj)
+            if sk[0] > 0:
+                hits.append((sk, reason, p))
+        hits.sort(key=lambda x: x[0], reverse=True)
+        scored_by_obj[obj_id] = hits
+        if hits:
+            top_pid = hits[0][2].id
+            assigned_counts[top_pid] = assigned_counts.get(top_pid, 0) + 1
+
     for obj in objectives:
         obj_id = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", "obj-1")
         obj_label = obj.get("label") if isinstance(obj, dict) else getattr(obj, "label", "")
-        matches = _rank_for_objective(papers, obj)
-        matched_papers = matches[:per_objective_quota]
+        hits = scored_by_obj.get(obj_id, [])
+        matched_papers = [p for _, _, p in hits[:per_objective_quota]]
         for p in matched_papers:
             obj_ids = list(getattr(p, "objective_ids", None) or [])
             if obj_id not in obj_ids:
@@ -1365,13 +1732,19 @@ def select_anchors_by_objective(
                 p.objective_ids = obj_ids
 
         anchor = matched_papers[0] if matched_papers else None
+        anchor_reason = hits[0][1] if hits else "none"
+        role = "primary_method" if anchor_reason.startswith(("exact_title_guess", "introduces_named_method")) else (
+            "shared_baseline_or_comparative" if anchor and assigned_counts.get(anchor.id, 0) > 1 else "supporting_study"
+        )
         anchor_by_objective[obj_id] = anchor
         coverage_hints[obj_id] = {
             "objective_id": obj_id,
             "label": obj_label,
-            "matched_papers": len(matches),
+            "matched_papers": len(hits),
             "selected_papers": len(matched_papers),
             "anchor_paper_id": getattr(anchor, "id", None) if anchor else None,
+            "anchor_reason": anchor_reason,
+            "anchor_role": role if anchor else "missing",
         }
 
     return anchor_by_objective, coverage_hints

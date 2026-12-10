@@ -150,7 +150,9 @@ from backend.models.database import PaperRecord, ResearchJob, SessionLocal, crea
 from backend.models.schemas import (
     Citation,
     CitationStatus,
+    ResearchDepth,
     ResearchInvestigation,
+    ResearchSource,
 )
 from backend.services.research_workflow import (
     _make_pipeline,
@@ -246,10 +248,71 @@ def _format_citation_location(c: Citation) -> str:
     return f"Page {page_num}"
 
 
+def load_exported_investigation(raw_payload: Any) -> ResearchInvestigation:
+    """
+    Backward-compatible loader for saved/older ResearchLens JSON exports.
+    Preserves unknown optional fields as None / 'Not extracted' rather than fabricating defaults.
+    """
+    if isinstance(raw_payload, ResearchInvestigation):
+        return raw_payload
+    if isinstance(raw_payload, (bytes, bytearray)):
+        raw_payload = raw_payload.decode("utf-8")
+    if isinstance(raw_payload, str):
+        data = json.loads(raw_payload)
+    elif isinstance(raw_payload, dict):
+        data = dict(raw_payload)
+    else:
+        raise ValueError("Unsupported investigation export payload type.")
+
+    if isinstance(data.get("investigation"), dict) and "question" not in data:
+        data = dict(data["investigation"])
+
+    data.setdefault("id", f"imported-{uuid.uuid4().hex[:8]}")
+    data.setdefault("depth", ResearchDepth.STANDARD.value)
+    data.setdefault("sources", [ResearchSource.ARXIV.value])
+    data.setdefault("status", "completed_with_warnings")
+    data.setdefault("createdAt", "")
+    data.setdefault("updatedAt", "")
+    return ResearchInvestigation.model_validate(data)
+
+
+def _resolve_publication_meta(inv: ResearchInvestigation) -> tuple[str, str, list[str]]:
+    """Resolve publication_status, publication_path, and stop_reasons cleanly; legacy exports yield 'unknown'."""
+    rep = inv.report
+    man = getattr(inv, "manifest", None)
+    dbg = inv.debug if isinstance(getattr(inv, "debug", None), dict) else {}
+    pub_status_raw = (
+        getattr(rep, "publication_status", None) if rep else None
+    ) or (getattr(man, "publication_status", None) if man else None) or dbg.get("publication_status")
+    pub_status = str(pub_status_raw).lower() if pub_status_raw else "unknown"
+    pub_path = (
+        (getattr(rep, "publication_path", None) if rep else None)
+        or (getattr(man, "publication_path", None) if man else None)
+        or dbg.get("publication_path")
+        or "unknown"
+    )
+    stop_reasons = list(
+        (getattr(rep, "stop_reasons", None) if rep else None)
+        or (getattr(man, "stop_reasons", None) if man else None)
+        or dbg.get("stop_reasons")
+        or []
+    )
+    return pub_status, pub_path, stop_reasons
+
+
 def build_markdown_report(inv: ResearchInvestigation) -> str:
     """Construct a clean, exportable Markdown document from investigation report."""
+    pub_status, pub_path, stop_reasons = _resolve_publication_meta(inv)
     if not inv.report:
-        return f"# ResearchLens Investigation\n\n**Status:** {inv.status}\n\n**Question:** {inv.question}"
+        stops = ", ".join(stop_reasons) if stop_reasons else "none recorded"
+        return (
+            f"# ResearchLens Investigation\n\n"
+            f"- **Publication Status**: `{pub_status.upper()}` (`{pub_path}`)\n"
+            f"- **Status**: `{inv.status}`\n"
+            f"- **Stop Reasons**: `{stops}`\n\n"
+            f"**Question:** {inv.question}\n\n"
+            f"**Details:** {inv.failure_reason or 'No synthesized report generated.'}"
+        )
 
     rep = inv.report
     ft_share = getattr(inv, "full_text_claim_share", None) or getattr(rep, "full_text_claim_share", None)
@@ -258,6 +321,8 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
         f"# Research Report: {inv.question}",
         "",
         f"- **Date**: {inv.createdAt[:10] if inv.createdAt else datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+        f"- **Publication Status**: `{pub_status.upper()}` (`{pub_path}`)",
+        f"- **Stop Reasons**: `{', '.join(stop_reasons) if stop_reasons else 'none recorded'}`",
         f"- **Status**: `{inv.status.upper()}`",
         f"- **Research Confidence**: `{inv.research_confidence}`",
         f"- **Citation Integrity**: `{_format_integrity_display(inv)}`",
@@ -269,6 +334,20 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
     lines.extend(["", "---", "", "## Executive Summary", "", rep.executiveSummary or "No summary available.", ""])
     if rep.research_coverage:
         lines.extend([rep.research_coverage, ""])
+    unresolved_md = [mt for mt in (getattr(rep, "missing_requirement_traces", None) or []) if getattr(mt, "status", "") in ("verified_absence", "unverified", "missing")]
+    if unresolved_md:
+        lines.extend(["## Missing Requirements & Evidence Gaps", ""])
+        for mt in unresolved_md:
+            lines.append(f"- **[{mt.status.upper()} | stage={mt.earliest_failed_stage}]** {mt.user_facing_gap or mt.description}")
+        lines.append("")
+    if getattr(rep, "contradictoryEvidence", "") or getattr(rep, "contradicted_findings", None):
+        lines.extend(["## Conflicting Findings", ""])
+        if rep.contradictoryEvidence:
+            lines.append(rep.contradictoryEvidence)
+        for cf in (rep.contradicted_findings or []):
+            if cf and cf != rep.contradictoryEvidence:
+                lines.append(f"- {cf}")
+        lines.append("")
     if any(cov.dimensions for cov in rep.objective_coverage.values()):
         from backend.services.evidence import DIMENSION_LABELS
 
@@ -300,13 +379,14 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
         lines.extend([
             "## Evidence-Backed Method Comparison",
             "",
-            "| Method | Mechanism | Performance | Tools | Failure Modes | Benchmark Scope | Provenance | Citations |",
-            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            "| Method | Mechanism | Performance | Tools | Failure Modes | Limitations | Benchmark Scope | Provenance | Citations |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ])
         for m in rep.method_comparison:
+            lim_val = getattr(m, "limitations", "Not established")
             lines.append(
                 f"| **{m.method}** | {m.mechanism} | {m.reported_result} | {m.external_tools} | "
-                f"{m.failure_modes} | {m.benchmark} | {m.source_type} | {m.citation_id} |"
+                f"{m.failure_modes} | {lim_val} | {m.benchmark} | {m.source_type} | {m.citation_id} |"
             )
         lines.append("")
 
@@ -400,7 +480,8 @@ def build_html_report(inv: ResearchInvestigation) -> str:
             findings_html += f"<h3>{escape(sec.sectionTitle)}</h3>"
             for p in sec.paragraphs:
                 badges = "".join([
-                    f"<span style='background:#065F46;color:#FFF;padding:2px 6px;border-radius:4px;font-size:0.75rem;margin-left:4px;'>[{c.badgeNumber}] {escape(c.paperTitle)}</span>"
+                    f"<span style='background:#065F46;color:#FFF;padding:2px 6px;border-radius:4px;font-size:0.75rem;margin-left:4px;'>"
+                    f"{f'[{c.badgeNumber}]' if (getattr(c, 'badgeNumber', 0) or 0) > 0 else '[Unresolved citation]'} {escape(c.paperTitle)}</span>"
                     for c in p.citations
                 ])
                 findings_html += f"<p>{escape(p.text)} {badges}</p>"
@@ -464,9 +545,11 @@ def build_html_report(inv: ResearchInvestigation) -> str:
   <h1>{question}</h1>
   <div class="meta-box">
     <strong>Date:</strong> {escape(created)} &nbsp;|&nbsp;
+    <strong>Publication Status:</strong> {escape(_resolve_publication_meta(inv)[0].upper())} ({escape(_resolve_publication_meta(inv)[1])}) &nbsp;|&nbsp;
     <strong>Confidence:</strong> {escape(inv.research_confidence)} &nbsp;|&nbsp;
     <strong>Citation Integrity:</strong> {escape(_format_integrity_display(inv))} &nbsp;|&nbsp;
     <strong>Papers Analyzed:</strong> {inv.papersAnalyzed}
+    <br/><strong>Stop Reason(s):</strong> {escape(', '.join(_resolve_publication_meta(inv)[2]) if _resolve_publication_meta(inv)[2] else 'none recorded')}
   </div>
   <h2>Executive Summary</h2>
   <p>{escape(rep.executiveSummary)}</p>
@@ -760,8 +843,24 @@ with tab_research:
     with col_clear:
         if st.button("Clear / Reset", use_container_width=True):
             st.session_state.pop("current_job_id", None)
+            st.session_state.pop("loaded_export_investigation", None)
             st.session_state.pop("prefill_question", None)
             st.rerun()
+
+    with st.expander("Open Saved Investigation Export (.json)", expanded=False):
+        uploaded_export = st.file_uploader(
+            "Load an exported ResearchLens JSON file (including older exports) to inspect and download reports:",
+            type=["json"],
+            key="open_saved_export_json",
+        )
+        if uploaded_export is not None:
+            try:
+                loaded_export = load_exported_investigation(uploaded_export.getvalue())
+                st.session_state["loaded_export_investigation"] = loaded_export.model_dump()
+                st.session_state.pop("current_job_id", None)
+                st.success(f"Loaded investigation export '{loaded_export.id}'.")
+            except Exception as exc:
+                st.error(f"Could not parse exported investigation JSON: {exc}")
 
     # ── Pipeline Execution Flow ───────────────────────────────────────────────
     if run_clicked:
@@ -917,20 +1016,28 @@ with tab_research:
 
     # ── Display Active Investigation Results ──────────────────────────────────
     active_job_id = st.session_state.get("current_job_id")
-    if active_job_id:
-        db_view = SessionLocal()
-        job_record = None
-        try:
-            job_record = db_view.query(ResearchJob).filter(ResearchJob.id == active_job_id).first()
-            if job_record:
-                investigation = job_to_investigation(job_record)
-            else:
+    loaded_export_data = st.session_state.get("loaded_export_investigation")
+    if active_job_id or loaded_export_data:
+        investigation = None
+        if loaded_export_data and not active_job_id:
+            try:
+                investigation = load_exported_investigation(loaded_export_data)
+            except Exception:
                 investigation = None
-        finally:
-            db_view.close()
+        else:
+            db_view = SessionLocal()
+            job_record = None
+            try:
+                job_record = db_view.query(ResearchJob).filter(ResearchJob.id == active_job_id).first()
+                if job_record:
+                    investigation = job_to_investigation(job_record)
+                else:
+                    investigation = None
+            finally:
+                db_view.close()
 
         if not investigation:
-            st.error(f"Investigation record '{active_job_id}' could not be loaded from database.")
+            st.error(f"Investigation record '{active_job_id or 'uploaded export'}' could not be loaded.")
         else:
             st.divider()
 
@@ -959,8 +1066,13 @@ with tab_research:
 
             status_text, status_cls = _status_badge_info(investigation.status)
             conf_text, conf_cls = _conf_badge_info(investigation.research_confidence)
+            pub_status_ui, pub_path_ui, stop_reasons_ui = _resolve_publication_meta(investigation)
 
             st.markdown(f"### Investigation: *{investigation.question}*")
+            st.caption(
+                f"**Publication Status:** `{pub_status_ui.upper()}` (`{pub_path_ui}`) · "
+                f"**Stop Reason(s):** `{', '.join(stop_reasons_ui) if stop_reasons_ui else 'none recorded'}`"
+            )
 
             # Metrics Row
             m1, m2, m3, m4, m5 = st.columns(5)
@@ -1016,8 +1128,13 @@ with tab_research:
             if investigation.failure_reason:
                 st.warning(f"**Investigation Finding / Reason:** {investigation.failure_reason}")
 
-            # Network warning notices if any scholarly API encountered delays
+            # Network / Provider warning notices
             retrieval_errs = investigation.debug.get("retrieval_errors") if investigation.debug else []
+            llm_warns = investigation.debug.get("llm_warnings") if investigation.debug else []
+            rep_warns = getattr(investigation.report, "retrieval_warnings", []) if investigation.report else []
+            combined_warns = list(dict.fromkeys([*(llm_warns or []), *(rep_warns or [])]))
+            if combined_warns:
+                st.warning(f"**Provider / Synthesis Warning:** {'; '.join(combined_warns)}")
             if retrieval_errs:
                 st.info(f"**Scholarly API Note:** {'; '.join(retrieval_errs)}")
 
@@ -1131,6 +1248,7 @@ with tab_research:
                                 "External Tools": m.external_tools,
                                 "Failure Modes": m.failure_modes,
                                 "Benchmark Scope": m.benchmark,
+                                "Limitations": getattr(m, "limitations", "Not established"),
                                 "Source Type": m.source_type,
                                 "Citations": m.citation_id,
                             }
@@ -1149,9 +1267,10 @@ with tab_research:
                                         cite_badges = []
                                         for c in para.citations:
                                             badge_color = "#065F46" if c.status == CitationStatus.VERIFIED else "#92400E"
+                                            b_lbl = f"[{c.badgeNumber}]" if (getattr(c, "badgeNumber", 0) or 0) > 0 else "[Unresolved citation]"
                                             cite_badges.append(
                                                 f"<span style='background-color:{badge_color};color:#FFF;padding:2px 6px;border-radius:4px;font-size:0.75rem;'>"
-                                                f"[{c.badgeNumber}] {escape(c.paperTitle)} ({escape(_format_citation_location(c))})</span>"
+                                                f"{b_lbl} {escape(c.paperTitle)} ({escape(_format_citation_location(c))})</span>"
                                             )
                                         st.markdown(" ".join(cite_badges), unsafe_allow_html=True)
 
@@ -1248,7 +1367,8 @@ with tab_research:
                 if all_citations:
                     for cite in all_citations:
                         badge_html = render_verdict_badge(cite.status.value)
-                        with st.expander(f"Citation [{cite.badgeNumber}]: {cite.claim[:90]}...", expanded=False):
+                        b_lbl = f"[{cite.badgeNumber}]" if (getattr(cite, "badgeNumber", 0) or 0) > 0 else "[Unresolved citation]"
+                        with st.expander(f"Citation {b_lbl}: {cite.claim[:90]}...", expanded=False):
                             st.markdown(f"**Assertion:** {cite.claim}")
                             st.markdown(f"**Verdict:** {badge_html}", unsafe_allow_html=True)
                             st.markdown(f"**Source Paper:** *{cite.paperTitle}* ({cite.year}) — {_format_citation_location(cite)}")
@@ -1380,6 +1500,7 @@ with tab_history:
             with col_load:
                 if st.button("Load Selected Investigation", type="primary", use_container_width=True):
                     st.session_state["current_job_id"] = selected_job_to_load
+                    st.session_state.pop("loaded_export_investigation", None)
                     st.rerun()
 
             with col_del:

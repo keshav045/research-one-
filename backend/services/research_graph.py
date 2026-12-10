@@ -21,6 +21,7 @@ Flow:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -34,13 +35,16 @@ from ..config import settings
 from ..models.schemas import (
     AcquisitionRecord,
     AuditResult,
+    CandidateTrace,
     Citation,
     CitationStatus,
     DiagnosticCounters,
     EvidenceRecord,
+    MissingRequirementTrace,
     ObjectiveCoverage,
     ObjectiveSpec,
     Paper,
+    RequestedRequirement,
     ResearchDepth,
     ResearchReport,
     ResearchSource,
@@ -48,8 +52,16 @@ from ..models.schemas import (
     StageStat,
 )
 from ..security import validate_research_query
-from .evidence import DIMENSION_LABELS, extract_and_verify_evidence, extract_and_verify_evidence_with_records
+from .evidence import (
+    DIMENSION_LABELS,
+    classify_verified_absence_vs_unverified,
+    detect_and_annotate_conflicts,
+    extract_and_verify_evidence,
+    extract_and_verify_evidence_with_records,
+)
 _default_extract_and_verify_evidence = extract_and_verify_evidence
+from .query_planner import extract_requested_requirements, is_single_paper_lookup
+from .ranker import build_retrieval_trace
 from .local_llm_service import _call_llm, synthesize_report
 from .report_validator import audit_final_report, freeze_audited_report, repair_final_report
 from .pdf_extractor import (
@@ -130,6 +142,152 @@ def _normalize_sources(raw: Any) -> List[ResearchSource]:
                 except ValueError:
                     sources.append(ResearchSource.ARXIV)
     return sources or [ResearchSource.ARXIV, ResearchSource.SEMANTIC_SCHOLAR, ResearchSource.OPENALEX]
+
+
+def _append_stage_stat(
+    stage_stats: List[Dict[str, Any]],
+    name: str,
+    *,
+    started_wall: float,
+    started_mono: float,
+    in_count: int = 0,
+    out_count: int = 0,
+    error: Optional[str] = None,
+) -> None:
+    ended_wall = time.time()
+    ended_mono = time.monotonic()
+    attempt_number = 1 + sum(1 for s in stage_stats if isinstance(s, dict) and s.get("name") == name)
+    stage_stats.append({
+        "name": name,
+        "attempt_id": f"{name}#{attempt_number}",
+        "attempt_number": attempt_number,
+        "started_at": datetime.fromtimestamp(started_wall, tz=timezone.utc).isoformat(),
+        "ended_at": datetime.fromtimestamp(ended_wall, tz=timezone.utc).isoformat(),
+        "monotonic_start": started_mono,
+        "monotonic_end": ended_mono,
+        "duration_ms": max(0, int((ended_mono - started_mono) * 1000)),
+        "in_count": in_count,
+        "out_count": out_count,
+        "error": error,
+    })
+
+
+def _parse_iso_ts(raw: Any) -> Optional[float]:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def summarize_stage_timing(
+    stage_stats: List[Dict[str, Any]],
+    run_budget: Optional[Dict[str, Any]] = None,
+    now_mono: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Summarize stage timing without overwriting repeated stage names.
+    Keeps every attempt in stage_attempts, sums all stage work into stage_work_ms,
+    and computes wall_time_ms counting overlapping stage intervals once.
+    """
+    seen_counts: Dict[str, int] = {}
+    stage_attempts: List[Dict[str, Any]] = []
+    stage_durations_ms: Dict[str, int] = {}
+    stage_work_ms = 0
+    intervals: List[tuple[float, float]] = []
+
+    for s in stage_stats or []:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name", "stage"))
+        seen_counts[name] = seen_counts.get(name, 0) + 1
+        attempt_num = int(s.get("attempt_number") or seen_counts[name])
+        attempt_id = str(s.get("attempt_id") or f"{name}#{attempt_num}")
+        dur = max(0, int(s.get("duration_ms", 0) or 0))
+        stage_durations_ms[name] = stage_durations_ms.get(name, 0) + dur
+        stage_work_ms += dur
+
+        m_start = s.get("monotonic_start")
+        m_end = s.get("monotonic_end")
+        if m_start is not None and m_end is not None and float(m_end) >= float(m_start):
+            intervals.append((float(m_start), float(m_end)))
+        else:
+            t_start = _parse_iso_ts(s.get("started_at"))
+            t_end = _parse_iso_ts(s.get("ended_at"))
+            if t_start is not None and t_end is not None and t_end >= t_start:
+                intervals.append((t_start, t_end))
+            elif t_start is not None and dur > 0:
+                intervals.append((t_start, t_start + dur / 1000.0))
+
+        stage_attempts.append({
+            "name": name,
+            "attempt_id": attempt_id,
+            "attempt_number": attempt_num,
+            "started_at": s.get("started_at", datetime.now(timezone.utc).isoformat()),
+            "ended_at": s.get("ended_at"),
+            "monotonic_start": m_start,
+            "monotonic_end": m_end,
+            "duration_ms": dur,
+            "in_count": int(s.get("in_count", 0) or 0),
+            "out_count": int(s.get("out_count", 0) or 0),
+            "error": s.get("error"),
+        })
+
+    merged_span_ms = 0
+    if intervals:
+        intervals.sort(key=lambda pair: pair[0])
+        merged: List[List[float]] = [[intervals[0][0], intervals[0][1]]]
+        for start, end in intervals[1:]:
+            if start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        merged_span_ms = int(sum(end - start for start, end in merged) * 1000)
+
+    budget_mono_start = (run_budget or {}).get("monotonic_started")
+    budget_elapsed_ms = 0
+    if budget_mono_start is not None:
+        end_ref = now_mono if now_mono is not None else time.monotonic()
+        budget_elapsed_ms = max(0, int((end_ref - float(budget_mono_start)) * 1000))
+
+    if intervals:
+        wall_time_ms = max(merged_span_ms, budget_elapsed_ms) if merged_span_ms > 0 else budget_elapsed_ms
+    elif budget_mono_start is not None and budget_elapsed_ms > 0 and budget_elapsed_ms >= stage_work_ms:
+        wall_time_ms = budget_elapsed_ms
+    else:
+        wall_time_ms = max(budget_elapsed_ms, stage_work_ms)
+
+    return {
+        "stage_attempts": stage_attempts,
+        "stage_durations_ms": stage_durations_ms,
+        "stage_work_ms": stage_work_ms,
+        "wall_time_ms": wall_time_ms,
+    }
+
+
+def _extract_supported_cells(coverage_by_objective: Dict[str, Any]) -> set[tuple[str, str]]:
+    cells: set[tuple[str, str]] = set()
+    for oid, cov in (coverage_by_objective or {}).items():
+        dims = cov.get("dimensions", {}) if isinstance(cov, dict) else getattr(cov, "dimensions", {})
+        for dim_name, dim_val in (dims or {}).items():
+            st = dim_val.get("status") if isinstance(dim_val, dict) else getattr(dim_val, "status", None)
+            if st == "supported":
+                cells.add((str(oid), str(dim_name)))
+    return cells
+
+
+def _extract_source_bindings(evidence_records: List[Any]) -> Dict[str, str]:
+    bindings: Dict[str, str] = {}
+    for ev in (evidence_records or []):
+        verdict = ev.get("verdict") if isinstance(ev, dict) else getattr(ev, "verdict", None)
+        if verdict not in ("verified", "partially_supported"):
+            continue
+        cid = str((ev.get("claim_id") if isinstance(ev, dict) else getattr(ev, "claim_id", "")) or "")
+        pid = str((ev.get("paper_id") if isinstance(ev, dict) else getattr(ev, "paper_id", "")) or "")
+        if cid:
+            bindings[cid] = pid
+    return bindings
 
 
 # ─── State Definition ─────────────────────────────────────────────────────────
@@ -329,7 +487,7 @@ def preflight_node(state: ResearchState) -> Dict[str, Any]:
         "max_repairs": int(getattr(settings, "MAX_REPAIRS", 2)),
         "retry_history": [],
         "local_evidence_retry_done": False,
-        "run_budget": {"started": time.time()},
+        "run_budget": {"started": time.time(), "monotonic_started": time.monotonic()},
         "debug_info": debug_info,
     }
 
@@ -343,6 +501,7 @@ async def plan_query_node(state: ResearchState) -> Dict[str, Any]:
     question = state["question"]
     logger.info("[LangGraph:PlanQuery] Planning queries for '%s'", question[:80])
     t0 = time.time()
+    m0 = time.monotonic()
 
     plan = await plan_queries(question)
 
@@ -360,16 +519,17 @@ async def plan_query_node(state: ResearchState) -> Dict[str, Any]:
     debug_info["queries_used"] = sub_queries
     debug_info["titles_retrieved"] = expected_titles
     debug_info["objectives"] = objectives
+    debug_info["requested_requirements"] = plan.get("requested_requirements") or extract_requested_requirements(question)
 
     stage_stats = list(state.get("stage_stats") or [])
-    stage_stats.append({
-        "name": "query_planning",
-        "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
-        "duration_ms": int((time.time() - t0) * 1000),
-        "in_count": 1,
-        "out_count": len(sub_queries),
-        "error": None,
-    })
+    _append_stage_stat(
+        stage_stats,
+        "query_planning",
+        started_wall=t0,
+        started_mono=m0,
+        in_count=1,
+        out_count=len(sub_queries),
+    )
 
     return {
         "intent": intent,
@@ -405,6 +565,7 @@ async def retrieve_node(state: ResearchState) -> Dict[str, Any]:
         len(sub_queries),
     )
     t0 = time.time()
+    m0 = time.monotonic()
 
     if retry_count == 0:
         reset_retrieval_session()
@@ -437,14 +598,14 @@ async def retrieve_node(state: ResearchState) -> Dict[str, Any]:
 
     stage_stats = list(state.get("stage_stats") or [])
     stage_name = f"candidate_retrieval_retry_{retry_count}" if retry_count > 0 else "candidate_retrieval"
-    stage_stats.append({
-        "name": stage_name,
-        "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
-        "duration_ms": int((time.time() - t0) * 1000),
-        "in_count": len(sub_queries),
-        "out_count": len(merged_papers),
-        "error": None,
-    })
+    _append_stage_stat(
+        stage_stats,
+        stage_name,
+        started_wall=t0,
+        started_mono=m0,
+        in_count=len(sub_queries),
+        out_count=len(merged_papers),
+    )
 
     return {
         "papers": merged_papers,
@@ -467,6 +628,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
     depth = _normalize_depth(state.get("depth"))
 
     t0 = time.time()
+    m0 = time.monotonic()
     logger.info("[LangGraph:RerankFetch] Deduplicating and ranking %d candidate papers...", len(papers))
 
     # Ranking assigns report-local IDs and extraction attaches passages to its copies.
@@ -491,7 +653,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         "reason": "not_factual_lookup",
     }
 
-    if intent == "factual_lookup":
+    if intent == "factual_lookup" or len(expected_titles) == 1:
         anchor_paper, enriched_candidates, anchor_debug = await select_anchor_paper(
             enriched_candidates,
             expected_titles,
@@ -506,7 +668,8 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
             )
 
     objectives = state.get("objectives") or []
-    ranked_papers = rank_papers(
+    ranked_papers = await asyncio.to_thread(
+        rank_papers,
         question=question,
         papers=enriched_candidates,
         question_type=intent,
@@ -571,9 +734,42 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
             for p in enriched_papers
         ]
     else:
-        enriched_papers, acquisition_records = await extract_passages_with_telemetry(
-            ranked_papers, max_workers=settings.MAX_PDF_WORKERS
+        _single_anchor_fast = bool(
+            anchor_paper is not None
+            and intent == "factual_lookup"
+            and anchor_debug.get("anchor_rule") in ("exact_title_in_question", "exact_title_guess")
+            and is_single_paper_lookup(question)
         )
+        enriched_papers = []
+        acquisition_records = []
+        if _single_anchor_fast:
+            anc_enriched, anc_acq = await extract_passages_with_telemetry([anchor_paper], max_workers=1)
+            anc_p = anc_enriched[0] if anc_enriched else None
+            if anc_p and anc_p.passages and not getattr(anc_p, "is_abstract_only", False) and len(anc_p.passages) >= 3:
+                enriched_papers = [anc_p]
+                acquisition_records = list(anc_acq)
+                for bg_p in ranked_papers:
+                    if bg_p.id == anc_p.id:
+                        continue
+                    bg_copy = bg_p.model_copy(deep=True)
+                    bg_copy.pdf_status = "SKIPPED"
+                    bg_copy.evidence_source = "none"
+                    enriched_papers.append(bg_copy)
+                    acquisition_records.append(
+                        AcquisitionRecord(
+                            paper_id=getattr(bg_copy, "canonical_id", None) or bg_copy.id,
+                            doi=bg_copy.doi or "",
+                            version=getattr(bg_copy, "version", None) or "",
+                            provider=bg_copy.source or "",
+                            status="skipped",
+                            error_code="single_paper_anchor_sufficient",
+                            evidence_source="none",
+                        )
+                    )
+        if not enriched_papers:
+            enriched_papers, acquisition_records = await extract_passages_with_telemetry(
+                ranked_papers, max_workers=settings.MAX_PDF_WORKERS
+            )
 
     passages_total = sum(len(p.passages or []) for p in enriched_papers)
     full_text_count = sum(1 for p in enriched_papers if (p.passages and not getattr(p, "is_abstract_only", False)))
@@ -582,7 +778,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
     # Build Vector Store
     vector_store = VectorStore()
     try:
-        vector_store.build(enriched_papers, question=question)
+        await asyncio.to_thread(vector_store.build, enriched_papers, question=question)
     except Exception as exc:
         logger.warning("[LangGraph:RerankFetch] Vector store build failed: %s", exc)
 
@@ -596,6 +792,14 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         acquisition_records=acquisition_records,
         provider_status=debug_info["source_status"],
     )
+    retrieval_trace = build_retrieval_trace(
+        candidates=deduped or papers,
+        ranked=enriched_papers,
+        acq_records=acquisition_records,
+        source_status=debug_info.get("source_status"),
+        provider_telemetry=debug_info.get("provider_telemetry"),
+    )
+    debug_info["retrieval_trace"] = [t.model_dump() for t in retrieval_trace]
     debug_info["unique_papers"] = unique_count
     debug_info["relevant_papers"] = len(enriched_papers)
     debug_info["full_text_papers"] = full_text_count
@@ -609,14 +813,14 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
     debug_info["top_papers"] = [p.title for p in ranked_papers[:5]]
 
     stage_stats = list(state.get("stage_stats") or [])
-    stage_stats.append({
-        "name": "relevance_rerank_and_pdf_extract",
-        "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
-        "duration_ms": int((time.time() - t0) * 1000),
-        "in_count": len(papers),
-        "out_count": passages_total,
-        "error": None,
-    })
+    _append_stage_stat(
+        stage_stats,
+        "relevance_rerank_and_pdf_extract",
+        started_wall=t0,
+        started_mono=m0,
+        in_count=len(papers),
+        out_count=passages_total,
+    )
 
     # Flatten passages for state consumers and verification
     passages: List[Dict[str, Any]] = []
@@ -661,6 +865,9 @@ async def verify_claims_node(state: ResearchState) -> Dict[str, Any]:
     anchor_by_objective = state.get("anchor_by_objective") or {}
 
     t0 = time.time()
+    m0 = time.monotonic()
+    prev_cells = _extract_supported_cells(state.get("coverage_by_objective") or {})
+    prev_bindings = _extract_source_bindings(state.get("evidence_records") or [])
     logger.info("[LangGraph:VerifyClaims] Verifying claims across %d papers (%d objectives)...", len(ranked_papers), len(objectives) or len(sub_questions))
 
     if extract_and_verify_evidence is not _default_extract_and_verify_evidence:
@@ -690,7 +897,8 @@ async def verify_claims_node(state: ResearchState) -> Dict[str, Any]:
                 gap_reason=None if matched_cites else "No verified claims for objective.",
             )
     else:
-        claims, citations, rejected_claims, removal_counts, evidence_records, coverage_by_objective = extract_and_verify_evidence_with_records(
+        claims, citations, rejected_claims, removal_counts, evidence_records, coverage_by_objective = await asyncio.to_thread(
+            extract_and_verify_evidence_with_records,
             question=question,
             sub_questions=sub_questions,
             papers=ranked_papers,
@@ -733,14 +941,40 @@ async def verify_claims_node(state: ResearchState) -> Dict[str, Any]:
     stage_stats = list(state.get("stage_stats") or [])
     attempt = int(state.get("retries", 0))
     stage_name = f"evidence_verification_retry_{attempt}" if attempt else "evidence_verification"
-    stage_stats.append({
-        "name": f"{stage_name}_existing_index" if state.get("focus_dimensions") is not None else stage_name,
-        "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
-        "duration_ms": int((time.time() - t0) * 1000),
-        "in_count": state.get("passages_total", 0),
-        "out_count": len(citations),
-        "error": None,
-    })
+    full_stage_name = f"{stage_name}_existing_index" if state.get("focus_dimensions") is not None else stage_name
+    _append_stage_stat(
+        stage_stats,
+        full_stage_name,
+        started_wall=t0,
+        started_mono=m0,
+        in_count=state.get("passages_total", 0),
+        out_count=len(citations),
+    )
+
+    if attempt > 0 or state.get("focus_dimensions") is not None:
+        curr_cells = _extract_supported_cells(coverage_by_objective)
+        curr_bindings = _extract_source_bindings(evidence_records)
+        newly_supported_cells = sorted(f"{oid}:{dim}" for oid, dim in (curr_cells - prev_cells))
+        new_evidence_ids = sorted(set(curr_bindings) - set(prev_bindings))
+        changed_sources = sorted(
+            f"{eid}:{prev_bindings.get(eid, '')}->{pid}"
+            for eid, pid in curr_bindings.items()
+            if eid in prev_bindings and prev_bindings[eid] != pid
+        )
+        prior_attempts = list(debug_info.get("retry_attempts") or [])
+        prior_attempts.append({
+            "attempt": len(prior_attempts) + 1,
+            "retry_number": attempt,
+            "strategy": "existing_index_cached_table" if state.get("focus_dimensions") is not None else "rewrite_query",
+            "newly_supported_cells": newly_supported_cells,
+            "distinct_evidence_ids": new_evidence_ids,
+            "changed_sources": changed_sources,
+            "elapsed_ms": max(0, int((time.monotonic() - m0) * 1000)),
+            "verified_before": len(state.get("verified") or []),
+            "verified_after": len(verified),
+            "made_progress": bool(newly_supported_cells or new_evidence_ids or changed_sources),
+        })
+        debug_info["retry_attempts"] = prior_attempts
 
     return {
         "claims": claims,
@@ -777,6 +1011,7 @@ async def rewrite_query_node(state: ResearchState) -> Dict[str, Any]:
     ]
 
     t0 = time.time()
+    m0 = time.monotonic()
     logger.info(
         "[LangGraph:RewriteNode] Verified=%d, missing_objectives=%s. Triggering retry %d/%d...",
         len(state.get("verified", [])),
@@ -834,14 +1069,14 @@ async def rewrite_query_node(state: ResearchState) -> Dict[str, Any]:
     })
 
     stage_stats = list(state.get("stage_stats") or [])
-    stage_stats.append({
-        "name": f"query_rewrite_attempt_{current_retries + 1}",
-        "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
-        "duration_ms": int((time.time() - t0) * 1000),
-        "in_count": len(prev_queries),
-        "out_count": len(new_sub_queries),
-        "error": None,
-    })
+    _append_stage_stat(
+        stage_stats,
+        f"query_rewrite_attempt_{current_retries + 1}",
+        started_wall=t0,
+        started_mono=m0,
+        in_count=len(prev_queries),
+        out_count=len(new_sub_queries),
+    )
 
     debug_info = dict(state.get("debug_info") or {})
     debug_info["retry_history"] = retry_history
@@ -857,9 +1092,17 @@ async def rewrite_query_node(state: ResearchState) -> Dict[str, Any]:
 
 
 async def retry_existing_evidence_node(state: ResearchState) -> Dict[str, Any]:
-    """Search the existing index for missing dimensions before another provider round."""
+    """Reuse cached tables and existing indexed passages for missing dimensions before fetching more papers."""
     focus = missing_evidence_dimensions(state)
-    update = await verify_claims_node({**state, "focus_dimensions": focus})
+    next_state = {**state, "focus_dimensions": focus}
+    if not next_state.get("vector_store") and next_state.get("ranked_papers"):
+        try:
+            vs = VectorStore()
+            vs.build(next_state["ranked_papers"], question=next_state.get("question", ""))
+            next_state["vector_store"] = vs
+        except Exception as exc:
+            logger.debug("[LangGraph:RetryExisting] VectorStore hydration skipped: %s", exc)
+    update = await verify_claims_node(next_state)
     return {**update, "local_evidence_retry_done": True}
 
 
@@ -899,6 +1142,7 @@ async def write_report_node(state: ResearchState) -> Dict[str, Any]:
     limited_evidence = len(verified) < min_required
 
     t0 = time.time()
+    m0 = time.monotonic()
     logger.info(
         "[LangGraph:WriteReport] Synthesizing report (verified=%d, min_required=%d, limited=%s)...",
         len(verified),
@@ -923,8 +1167,37 @@ async def write_report_node(state: ResearchState) -> Dict[str, Any]:
     anchor_rule = anchor_debug.get("anchor_rule", "none")
 
     debug_info["objectives"] = state.get("objectives") or debug_info.get("objectives") or []
-    debug_info["evidence_records"] = state.get("evidence_records") or []
+    if state.get("intent"):
+        debug_info["intent"] = state["intent"]
+    ev_recs_state = list(state.get("evidence_records") or [])
+    debug_info["evidence_records"] = ev_recs_state
     debug_info["anchor_by_objective"] = state.get("anchor_by_objective") or {}
+    req_list = debug_info.get("requested_requirements") or (debug_info.get("plan") or {}).get("requested_requirements") or extract_requested_requirements(question)
+    debug_info["requested_requirements"] = req_list
+    abs_unv_records = classify_verified_absence_vs_unverified(
+        question, ranked_papers, state.get("vector_store"), ev_recs_state
+    )
+    debug_info["absence_and_unverified_records"] = [r.model_dump(mode="json") for r in abs_unv_records]
+    prelim_conflicts = detect_and_annotate_conflicts(ev_recs_state)
+    debug_info["conflicting_findings"] = prelim_conflicts
+    prelim_traces, prelim_stops = _build_missing_requirement_traces_and_stop_reasons(
+        question=question,
+        requested_reqs=req_list,
+        evidence_records=ev_recs_state,
+        absence_unverified_records=abs_unv_records,
+        retrieval_trace=debug_info.get("retrieval_trace") or [],
+        retry_attempts=debug_info.get("retry_attempts") or [],
+        source_status=debug_info.get("source_status") or {},
+        local_retry_done=bool(state.get("local_evidence_retry_done")),
+        retries=int(state.get("retries", state.get("retry_count", 0)) or 0),
+        max_retries=int(state.get("max_retries", MAX_RETRIES) or 0),
+        budget_exceeded=bool(debug_info.get("budget_exceeded")),
+        latest_audit=None,
+        repair_count=int(state.get("repair_count", 0) or 0),
+        max_repairs=int(state.get("max_repairs", getattr(settings, "MAX_REPAIRS", 2)) or 0),
+    )
+    debug_info["missing_requirement_traces"] = [t.model_dump(mode="json") for t in prelim_traces]
+    debug_info["stop_reasons"] = prelim_stops
 
     report, integrity, removed_sentences = await synthesize_report(
         question=question,
@@ -966,14 +1239,14 @@ async def write_report_node(state: ResearchState) -> Dict[str, Any]:
         passages_total=state.get("passages_total", 0),
     )
 
-    stage_stats_dicts.append({
-        "name": "report_synthesis",
-        "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
-        "duration_ms": int((time.time() - t0) * 1000),
-        "in_count": len(citations),
-        "out_count": 1,
-        "error": None,
-    })
+    _append_stage_stat(
+        stage_stats_dicts,
+        "report_synthesis",
+        started_wall=t0,
+        started_mono=m0,
+        in_count=len(citations),
+        out_count=1,
+    )
 
     return {
         "report": report,
@@ -1006,6 +1279,7 @@ async def final_audit_node(state: ResearchState) -> Dict[str, Any]:
         return {"audit_results": []}
 
     t0 = time.time()
+    m0 = time.monotonic()
     # Preserve insufficient_evidence placeholder reports cleanly
     if state.get("status") == "insufficient_evidence" and not getattr(report, "findings", None) and not citations:
         audit_res = AuditResult(passed=True, audited_claims_count=0, integrity_ratio=None, integrity_display="N/A (insufficient evidence)")
@@ -1014,7 +1288,8 @@ async def final_audit_node(state: ResearchState) -> Dict[str, Any]:
             "debug_info": debug_info,
         }
 
-    audit_res, failed_items = audit_final_report(
+    audit_res, failed_items = await asyncio.to_thread(
+        audit_final_report,
         report=report,
         citations=citations,
         evidence_records=evidence_records,
@@ -1029,7 +1304,8 @@ async def final_audit_node(state: ResearchState) -> Dict[str, Any]:
             citations=citations,
             final_strip=True,
         )
-        audit_res, failed_items = audit_final_report(
+        audit_res, failed_items = await asyncio.to_thread(
+            audit_final_report,
             report=report,
             citations=citations,
             evidence_records=evidence_records,
@@ -1043,14 +1319,15 @@ async def final_audit_node(state: ResearchState) -> Dict[str, Any]:
     debug_info["post_audit"] = audit_res.model_dump()
     debug_info["repair_count"] = repair_count
 
-    stage_stats_dicts.append({
-        "name": f"post_generation_audit_{len(audit_history)}",
-        "started_at": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(),
-        "duration_ms": int((time.time() - t0) * 1000),
-        "in_count": audit_res.audited_claims_count,
-        "out_count": audit_res.supported_claims_count,
-        "error": None if audit_res.passed else f"{audit_res.rejected_claims_count} claim issue(s)",
-    })
+    _append_stage_stat(
+        stage_stats_dicts,
+        f"post_generation_audit_{len(audit_history)}",
+        started_wall=t0,
+        started_mono=m0,
+        in_count=audit_res.audited_claims_count,
+        out_count=audit_res.supported_claims_count,
+        error=None if audit_res.passed else f"{audit_res.rejected_claims_count} claim issue(s)",
+    )
 
     return {
         "report": report,
@@ -1123,6 +1400,50 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
     failure_reason = state.get("failure_reason")
     status_reasons = list(state.get("status_reasons") or [])
 
+    timing = summarize_stage_timing(stage_stats, run_budget=state.get("run_budget"))
+    durations_ms = timing["stage_durations_ms"]
+    wall_time_ms = timing["wall_time_ms"]
+    stage_work_ms = timing["stage_work_ms"]
+    stage_attempts = timing["stage_attempts"]
+    planner_debug = state.get("planner_debug") or debug_info.get("plan") or {}
+    retry_attempts = list(debug_info.get("retry_attempts") or [])
+    budget_sec = float(getattr(settings, "RUN_BUDGET_SECONDS", 240.0))
+    budget_exceeded_flag = bool((wall_time_ms / 1000.0) > budget_sec or debug_info.get("budget_exceeded"))
+    repair_cnt = int(state.get("repair_count", 0) or 0)
+    max_repairs_cfg = int(state.get("max_repairs", getattr(settings, "MAX_REPAIRS", 2)) or 0)
+
+    q_text = str(state.get("question") or getattr(report, "original_question", "") or "")
+    req_list = debug_info.get("requested_requirements") or planner_debug.get("requested_requirements") or (
+        extract_requested_requirements(q_text) if q_text else []
+    )
+    abs_unv_records = classify_verified_absence_vs_unverified(
+        q_text, ranked_papers, state.get("vector_store"), ev_records
+    )
+    conflicting_findings = detect_and_annotate_conflicts(ev_records)
+    raw_retrieval_trace = debug_info.get("retrieval_trace") or []
+    trace_objs: list[CandidateTrace] = [
+        t if isinstance(t, CandidateTrace) else CandidateTrace(**t)
+        for t in raw_retrieval_trace
+    ]
+
+    missing_traces, stop_reasons = _build_missing_requirement_traces_and_stop_reasons(
+        question=q_text,
+        requested_reqs=req_list,
+        evidence_records=ev_records,
+        absence_unverified_records=abs_unv_records,
+        retrieval_trace=trace_objs,
+        retry_attempts=retry_attempts,
+        source_status=debug_info.get("source_status") or {},
+        local_retry_done=bool(state.get("local_evidence_retry_done")),
+        retries=int(state.get("retries", state.get("retry_count", 0)) or 0),
+        max_retries=int(state.get("max_retries", MAX_RETRIES) or 0),
+        budget_exceeded=budget_exceeded_flag,
+        latest_audit=latest_audit,
+        repair_count=repair_cnt,
+        max_repairs=max_repairs_cfg,
+        report=report,
+    )
+
     if latest_audit is not None:
         debug_info["post_audit"] = latest_audit.model_dump()
         debug_info["citation_integrity"] = latest_audit.integrity_ratio or 0.0
@@ -1137,7 +1458,41 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
             status = "completed_with_warnings"
             status_reasons = ["The final audit verified detailed evidence after the draft answer had insufficient support."]
 
+    has_unresolved_gaps = any(t.status in ("verified_absence", "unverified", "missing") for t in missing_traces)
+    if latest_audit is not None and not latest_audit.passed:
+        publication_status = "failed"
+        publication_path = "exhausted_repair"
+    elif status in ("failed", "generation_error"):
+        publication_status = "failed"
+        publication_path = "budget_timeout" if budget_exceeded_flag else "exhausted_repair"
+    elif budget_exceeded_flag and not (getattr(report, "findings", None)):
+        publication_status = "failed"
+        publication_path = "budget_timeout"
+    elif status == "insufficient_evidence" and not (latest_audit and latest_audit.supported_claims_count > 0):
+        publication_status = "failed" if not (report and report.findings) else "partial"
+        publication_path = "insufficient_evidence"
+    elif has_unresolved_gaps or status == "completed_with_warnings" or bool(getattr(report, "missing_objectives", None)) or bool(getattr(report, "insufficient_evidence", None)):
+        publication_status = "partial"
+        if budget_exceeded_flag:
+            publication_path = "budget_timeout"
+        elif repair_cnt > 0 and latest_audit and latest_audit.passed:
+            publication_path = "recovered_after_repair"
+        else:
+            publication_path = "partial_gaps"
+    else:
+        publication_status = "passed"
+        publication_path = "recovered_after_repair" if repair_cnt > 0 else "clean_audit"
+
     if report is not None:
+        report.publication_status = publication_status
+        report.publication_path = publication_path
+        report.stop_reasons = stop_reasons
+        report.requested_requirements = [
+            r if isinstance(r, RequestedRequirement) else RequestedRequirement(**r)
+            for r in req_list
+        ]
+        report.missing_requirement_traces = missing_traces
+        report.conflicting_findings = conflicting_findings
         if latest_audit is not None:
             freeze_audited_report(report, latest_audit)
         if report.missing_objectives and status in ("completed", "completed_with_warnings"):
@@ -1146,6 +1501,12 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
         if any(d.status != "supported" for cov in report.objective_coverage.values() for d in cov.dimensions.values()) and status == "completed":
             status = "completed_with_warnings"
             status_reasons.append("Some required evidence dimensions remain unresolved.")
+
+    debug_info["publication_status"] = publication_status
+    debug_info["publication_path"] = publication_path
+    debug_info["stop_reasons"] = stop_reasons
+    debug_info["missing_requirement_traces"] = [t.model_dump() for t in missing_traces]
+    debug_info["conflicting_findings"] = conflicting_findings
 
     cited_ids = {
         getattr(p, "canonical_id", None) or p.id
@@ -1183,14 +1544,11 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
     cache_hits = sum(int(v.get("cache_hits", 0)) for v in prov_tel.values() if isinstance(v, dict))
     cache_misses = sum(int(v.get("cache_misses", 0)) for v in prov_tel.values() if isinstance(v, dict))
     req_counts = {str(k): int(v.get("requests", 0)) for k, v in prov_tel.items() if isinstance(v, dict)}
-    durations_ms = {str(s.get("name", "stage")): int(s.get("duration_ms", 0)) for s in stage_stats if isinstance(s, dict)}
-    total_ms = sum(durations_ms.values())
-    budget_sec = float(getattr(settings, "RUN_BUDGET_SECONDS", 240.0))
 
     run_id = state.get("run_id") or f"run-{uuid.uuid4().hex[:10]}"
     manifest = RunManifest(
         run_id=run_id,
-        started_at=stage_stats[0].get("started_at", datetime.now(timezone.utc).isoformat()) if stage_stats else datetime.now(timezone.utc).isoformat(),
+        started_at=stage_attempts[0].get("started_at", datetime.now(timezone.utc).isoformat()) if stage_attempts else datetime.now(timezone.utc).isoformat(),
         completed_at=datetime.now(timezone.utc).isoformat(),
         llm_provider=str(debug_info.get("writer_provider", "none")),
         llm_model=str(debug_info.get("writer_model", "none")),
@@ -1201,11 +1559,23 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
         cache_misses=cache_misses,
         request_counts=req_counts,
         stage_durations_ms=durations_ms,
+        wall_time_ms=wall_time_ms,
+        stage_work_ms=stage_work_ms,
+        stage_attempts=stage_attempts,
         retry_count=int(state.get("retries", state.get("retry_count", 0)) or 0),
-        repair_count=int(state.get("repair_count", 0) or 0),
+        retry_attempts=retry_attempts,
+        repair_count=repair_cnt,
         budget_seconds=budget_sec,
-        budget_exceeded=(total_ms / 1000.0) > budget_sec,
-        total_elapsed_ms=total_ms,
+        budget_exceeded=budget_exceeded_flag,
+        total_elapsed_ms=wall_time_ms,
+        fallback_reason=planner_debug.get("fallback_reason") or debug_info.get("fallback_reason"),
+        planner_config=planner_debug.get("planner_config") or {},
+        schema_validation=planner_debug.get("schema_validation") or {},
+        retrieval_trace=trace_objs,
+        missing_requirement_traces=missing_traces,
+        stop_reasons=stop_reasons,
+        publication_status=publication_status,
+        publication_path=publication_path,
     )
     debug_info["manifest"] = manifest.model_dump()
 
@@ -1289,14 +1659,48 @@ def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite
     has_enough_global = verified_count >= min_required
     objectives = state.get("objectives") or []
     missing_objs = objectives_without_required_evidence(state) if len(objectives) > 1 else []
+    budget = state.get("run_budget") or {}
+    mono_start = budget.get("monotonic_started")
+    budget_ok = not (
+        (mono_start is not None and time.monotonic() - float(mono_start) >= settings.RUN_BUDGET_SECONDS)
+        or (mono_start is None and budget.get("started") is not None and time.time() - budget.get("started") >= settings.RUN_BUDGET_SECONDS)
+    )
+    has_local_dim_retry = bool(
+        budget_ok
+        and (state.get("vector_store") or state.get("passages"))
+        and missing_evidence_dimensions(state)
+        and not state.get("local_evidence_retry_done")
+    )
 
     if has_enough_global and not missing_objs:
+        return "retry_existing_evidence" if has_local_dim_retry else "write_report"
+    if not budget_ok:
         return "write_report"
-    start = (state.get("run_budget") or {}).get("started")
-    if start is not None and time.time() - start >= settings.RUN_BUDGET_SECONDS:
-        return "write_report"
-    if state.get("vector_store") and missing_evidence_dimensions(state) and not state.get("local_evidence_retry_done"):
+    if has_local_dim_retry:
         return "retry_existing_evidence"
+    retry_attempts = (state.get("debug_info") or {}).get("retry_attempts") or []
+    external_attempts = [a for a in retry_attempts if a.get("strategy") == "rewrite_query"]
+    if retries > 0 and external_attempts and not external_attempts[-1].get("made_progress"):
+        retry_hist = state.get("retry_history") or []
+        prev_qs = {
+            " ".join(q.casefold().split())
+            for r in retry_hist
+            for q in (r.get("previous_queries", []) + r.get("rewritten_queries", []))
+        }
+        gaps = missing_evidence_dimensions(state)
+        has_untried_strategy = False
+        for obj in objectives:
+            oid = obj.get("objective_id") if isinstance(obj, dict) else getattr(obj, "objective_id", None)
+            label = obj.get("label") if isinstance(obj, dict) else getattr(obj, "label", "")
+            for dim in gaps.get(oid, []):
+                focus = DIMENSION_LABELS.get(dim, dim.replace("_", " "))
+                if " ".join(f"{label} {focus}".casefold().split()) not in prev_qs:
+                    has_untried_strategy = True
+                    break
+            if has_untried_strategy:
+                break
+        if not has_untried_strategy:
+            return "write_report"
     telemetry = (state.get("debug_info") or {}).get("provider_telemetry") or {}
     request_count = sum(int(value.get("requests", 0)) for value in telemetry.values() if isinstance(value, dict))
     if retries >= max_retries or request_count >= settings.RUN_MAX_PROVIDER_REQUESTS:
@@ -1304,8 +1708,250 @@ def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite
     return "rewrite_query"
 
 
+def _build_missing_requirement_traces_and_stop_reasons(
+    question: str,
+    requested_reqs: list[Any],
+    evidence_records: list[EvidenceRecord],
+    absence_unverified_records: list[EvidenceRecord],
+    retrieval_trace: list[Any],
+    retry_attempts: list[dict[str, Any]],
+    source_status: dict[str, str],
+    local_retry_done: bool,
+    retries: int,
+    max_retries: int,
+    budget_exceeded: bool,
+    latest_audit: Optional[AuditResult],
+    repair_count: int,
+    max_repairs: int,
+    report: Optional[ResearchReport] = None,
+) -> tuple[list[MissingRequirementTrace], list[str]]:
+    """Build end-to-end diagnostic traces explaining missing/unverified requirements and exact stop reasons."""
+    traces: list[MissingRequirementTrace] = []
+    trace_objs = [t if isinstance(t, CandidateTrace) else CandidateTrace(**t) for t in retrieval_trace]
+
+    retry_outcome = "not_needed"
+    if retry_attempts:
+        last_att = retry_attempts[-1]
+        if last_att.get("strategy") == "existing_index_cached_table" and not local_retry_done:
+            retry_outcome = "local_table_retry_attempted"
+        elif last_att.get("strategy") == "rewrite_query" and not last_att.get("made_progress"):
+            retry_outcome = "no_new_progress_stopped"
+        else:
+            retry_outcome = f"{last_att.get('strategy', 'retry')}_attempted"
+    elif local_retry_done:
+        retry_outcome = "local_table_retry_attempted"
+
+    for r_raw in requested_reqs or []:
+        req = r_raw if isinstance(r_raw, dict) else r_raw.model_dump()
+        req_id = str(req.get("requirement_id") or f"req-{len(traces) + 1}")
+        obj_id = str(req.get("objective_id") or "obj-1")
+        desc = str(req.get("raw_clause") or req.get("metric") or question)
+        kind = str(req.get("kind") or "general")
+        meth = (req.get("method") or "").lower()
+        ds = (req.get("dataset") or "").lower()
+        met = (req.get("metric") or "").lower()
+
+        abs_matches = []
+        matched_ev_ids: list[str] = []
+        search_pool = list(evidence_records)
+        for ev in search_pool:
+            if getattr(ev, "missing_evidence_kind", None):
+                continue
+            ev_blob = " ".join([
+                ev.claim_text or "",
+                ev.exact_quote or "",
+                ev.metric_name or "",
+                ev.dataset or "",
+                ev.model or "",
+                ev.column_header or "",
+            ]).lower()
+            if kind == "table":
+                if ev.table_id or (report and getattr(report, "comparisonTable", None)):
+                    matched_ev_ids.append(ev.claim_id)
+            elif kind == "runtime":
+                if (
+                    re.search(r"\b(?:runtime|latency|inference\s+time|\d+(?:\.\d+)?\s*(?:ms|s))\b", ev_blob)
+                    and not re.search(r"\b(?:does\s+not\s+report|no\s+per-method\s+runtime)\b", ev_blob)
+                    and (not meth or meth in ev_blob)
+                ):
+                    matched_ev_ids.append(ev.claim_id)
+            else:
+                meth_ok = (not meth) or (meth in ev_blob)
+                ds_ok = (not ds) or (ds in ev_blob)
+                met_toks = [t for t in re.findall(r"[a-z0-9]+", met) if len(t) >= 2]
+                met_ok = (
+                    (not met_toks)
+                    or met in ("reported finding", "reported metrics")
+                    or any(t in ev_blob for t in met_toks)
+                    or bool(ev.value)
+                )
+                if meth_ok and ds_ok and met_ok:
+                    matched_ev_ids.append(ev.claim_id)
+
+        if not matched_ev_ids and report is not None and not evidence_records:
+            rep_blob = " ".join([
+                report.executiveSummary or "",
+                *(p.text for s in (report.findings or []) for p in (s.paragraphs or [])),
+            ]).lower()
+            meth_ok = (not meth) or (meth in rep_blob)
+            ds_ok = (not ds) or (ds in rep_blob)
+            if meth_ok and ds_ok and report.cited_references:
+                matched_ev_ids.append("report-cited")
+
+        if matched_ev_ids or (kind == "table" and report and getattr(report, "comparisonTable", None)):
+            traces.append(MissingRequirementTrace(
+                requirement_id=req_id,
+                objective_id=obj_id,
+                description=desc,
+                status="satisfied",
+                earliest_failed_stage="none",
+                evidence_ids_considered=matched_ev_ids,
+                retry_outcome="not_needed",
+                terminal_reason="Satisfied by verified evidence.",
+                confidence_basis="observed",
+                user_facing_gap="",
+            ))
+            continue
+
+        abs_matches = [
+            ar for ar in absence_unverified_records
+            if ar.missing_evidence_kind == "verified_absence"
+            and (
+                kind != "runtime"
+                or re.search(r"\b(?:runtime|latency|timing|per-method)\b", ar.claim_text or "", re.I)
+            )
+            and (
+                not met
+                or met in ("reported finding", "reported metrics")
+                or any(t in (ar.claim_text or "").lower() for t in re.findall(r"[a-z0-9]+", met) if len(t) >= 2)
+                or re.search(r"\b(?:does\s+not\s+report|not\s+reported|absent)\b", ar.claim_text or "", re.I)
+            )
+        ]
+        if abs_matches:
+            ar = abs_matches[0]
+            traces.append(MissingRequirementTrace(
+                requirement_id=req_id,
+                objective_id=obj_id,
+                description=desc,
+                status="verified_absence",
+                earliest_failed_stage="evidence_extraction",
+                evidence_ids_considered=[ar.claim_id],
+                retry_outcome=retry_outcome,
+                terminal_reason=f"Verified absence in full text: {ar.claim_text[:180]}",
+                confidence_basis="observed",
+                user_facing_gap=ar.claim_text if ar.table_id else f"The study does not report a value for {desc}.",
+            ))
+            continue
+
+        unv_matches = [
+            ar for ar in absence_unverified_records
+            if ar.missing_evidence_kind == "unverified_fetch_or_abstract"
+            and (
+                not req.get("source_target")
+                or any(tok in (ar.claim_text or "").lower() for tok in re.findall(r"[a-z0-9]+", str(req.get("source_target")).lower()) if len(tok) >= 2)
+                or len(absence_unverified_records) == 1
+            )
+        ]
+        if unv_matches:
+            ar = unv_matches[0]
+            traces.append(MissingRequirementTrace(
+                requirement_id=req_id,
+                objective_id=obj_id,
+                description=desc,
+                status="unverified",
+                earliest_failed_stage="pdf_fetch",
+                evidence_ids_considered=[ar.claim_id],
+                retry_outcome=retry_outcome,
+                terminal_reason=f"Source fetch failed or abstract-only: {ar.claim_text[:180]}",
+                confidence_basis="observed",
+                user_facing_gap=f"We could not verify a value for {desc} because full text was unavailable.",
+            ))
+            continue
+
+        prov_fail = next((t for t in trace_objs if t.first_lost_stage in ("provider_timeout", "provider_rate_limit", "provider_fetch")), None)
+        cutoff_fail = next((t for t in trace_objs if t.first_lost_stage == "ranking_cutoff"), None)
+        if prov_fail is not None:
+            traces.append(MissingRequirementTrace(
+                requirement_id=req_id,
+                objective_id=obj_id,
+                description=desc,
+                status="missing",
+                earliest_failed_stage=prov_fail.first_lost_stage or "provider_timeout",
+                evidence_ids_considered=[],
+                retry_outcome=retry_outcome,
+                terminal_reason=prov_fail.exclusion_reason or f"Provider issue ({prov_fail.provider_issue}).",
+                confidence_basis="observed",
+                user_facing_gap=f"We could not verify {desc} due to scholarly provider failure ({prov_fail.exclusion_reason}).",
+            ))
+        elif cutoff_fail is not None:
+            traces.append(MissingRequirementTrace(
+                requirement_id=req_id,
+                objective_id=obj_id,
+                description=desc,
+                status="missing",
+                earliest_failed_stage="ranking_cutoff",
+                evidence_ids_considered=[],
+                retry_outcome=retry_outcome,
+                terminal_reason=cutoff_fail.exclusion_reason or "Candidate dropped at ranking cutoff.",
+                confidence_basis="inferred",
+                user_facing_gap=f"We could not verify {desc}; relevant candidates may have been dropped by ranking cutoff.",
+            ))
+        else:
+            traces.append(MissingRequirementTrace(
+                requirement_id=req_id,
+                objective_id=obj_id,
+                description=desc,
+                status="missing",
+                earliest_failed_stage="evidence_verification",
+                evidence_ids_considered=[ev.claim_id for ev in evidence_records[:5]],
+                retry_outcome=retry_outcome,
+                terminal_reason="No retrieved passage provided verified support for this requirement.",
+                confidence_basis="observed" if evidence_records else "unknown",
+                user_facing_gap=f"We could not verify {desc} in the available retrieved passages.",
+            ))
+
+    stop_reasons: list[str] = []
+    if budget_exceeded:
+        stop_reasons.append("runtime_budget_exceeded")
+    for t in trace_objs:
+        if t.first_lost_stage in ("provider_timeout", "provider_rate_limit"):
+            stop_reasons.append(f"{t.first_lost_stage}:{t.provider}")
+    for prov, st in (source_status or {}).items():
+        if st in ("TIMEOUT", "RATE_LIMITED", "ERROR"):
+            stop_reasons.append(f"source_{st.lower()}:{prov}")
+    if local_retry_done:
+        stop_reasons.append("local_cached_table_retry_attempted")
+    if retry_attempts and any(a.get("strategy") == "rewrite_query" and not a.get("made_progress") for a in retry_attempts):
+        stop_reasons.append("retry_stopped_no_new_progress")
+    if max_retries > 0 and retries >= max_retries:
+        stop_reasons.append("max_retrieval_retries_reached")
+    if any(t.status == "verified_absence" for t in traces):
+        stop_reasons.append("verified_study_absence_reported")
+    if any(t.status == "unverified" for t in traces):
+        stop_reasons.append("unverified_source_fetch_or_abstract_only")
+    if latest_audit is not None:
+        if latest_audit.passed:
+            stop_reasons.append("audit_passed_after_repair" if repair_count > 0 else "audit_passed_clean")
+        else:
+            stop_reasons.append("repair_cap_exhausted_audit_failed" if repair_count >= max_repairs else "final_audit_failed")
+
+    return traces, list(dict.fromkeys(stop_reasons))
+
+
 def route_after_rewrite(state: ResearchState) -> Literal["retrieve", "write_report"]:
-    return "retrieve" if state.get("sub_queries") else "write_report"
+    new_qs = [" ".join(q.casefold().split()) for q in (state.get("sub_queries") or []) if q]
+    if not new_qs:
+        return "write_report"
+    retry_hist = state.get("retry_history") or []
+    if len(retry_hist) >= 2:
+        prior_sets = {
+            tuple(" ".join(q.casefold().split()) for q in (r.get("previous_queries") or []))
+            for r in retry_hist[:-1]
+        }
+        cur_tuple = tuple(new_qs)
+        if cur_tuple in prior_sets:
+            return "write_report"
+    return "retrieve"
 
 
 # ─── Graph Builder ────────────────────────────────────────────────────────────

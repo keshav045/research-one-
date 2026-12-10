@@ -104,8 +104,12 @@ class VectorStore:
         max_cap = getattr(settings, "MAX_PASSAGES_PER_PAPER", 0)
 
         q_tokens = set()
+        q_sec_reqs: set[str] = set()
+        q_tbl_reqs: set[str] = set()
         if question:
             q_tokens = {w for w in re.sub(r"[^\w\s]", "", question.lower()).split() if len(w) > 2}
+            q_sec_reqs = set(re.findall(r"\bsection\s+(\d+(?:\.\d+)?)\b", question.lower()))
+            q_tbl_reqs = set(re.findall(r"\btable\s+(\d+)\b", question.lower()))
 
         for paper in papers:
             if not paper.passages:
@@ -115,12 +119,16 @@ class VectorStore:
             seen_hashes: set[str] = set()
 
             for passage in paper.passages:
-                # 1. Skip non-body sections
+                # 1. Skip non-body sections, except Appendix passages with empirical tables/metrics
                 if skip_nonbody:
                     sec = (passage.section or "").strip().lower()
                     if sec in NONBODY_SECTIONS or any(sec.startswith(nb) for nb in NONBODY_SECTIONS):
-                        total_skipped_nonbody += 1
-                        continue
+                        is_empirical_appendix = ("appendix" in sec) and bool(
+                            re.search(r"\btable\b|\|\s*[-+\d]|\b\d+(?:\.\d+)?\s*(?:%|(?:kwh|ms|s|f1)\b)", passage.text or "", re.I)
+                        )
+                        if not is_empirical_appendix:
+                            total_skipped_nonbody += 1
+                            continue
 
                 # 2. Drop duplicate / near-duplicate passages within the same paper
                 norm_text = _normalize_passage_text(passage.text)
@@ -132,16 +140,30 @@ class VectorStore:
 
                 accepted_passages.append(passage)
 
-            # 3. Optional passage cap per paper
+            # 3. Optional passage cap per paper (preserve structured tables & appendix tables on late pages)
             if max_cap > 0 and len(accepted_passages) > max_cap:
                 effective_cap = max(max_cap, 15)  # never cap below minimum needed for evidence
                 if len(accepted_passages) > effective_cap:
                     orig_count = len(accepted_passages)
-                    if q_tokens:
-                        accepted_passages.sort(
-                            key=lambda p: (_score_passage_overlap(p.text, q_tokens), -p.page),
-                            reverse=True,
+                    def _keep_priority(p: PaperPassage) -> tuple[float, float, int]:
+                        sec_low = (p.section or "").lower()
+                        sec_num = str(getattr(p, "section_number", "") or "").strip().lower()
+                        txt_head = (p.text or "")[:120].lower()
+                        is_table_or_app = (
+                            sec_low.startswith("table")
+                            or "appendix" in sec_low
+                            or "appendix table" in txt_head
+                            or bool(re.match(r"^\s*(?:appendix\s+)?table\s+[a-z0-9]+", txt_head))
                         )
+                        req_loc_match = (
+                            (bool(q_sec_reqs) and bool(sec_num) and any(sec_num == qn or sec_num.startswith(f"{qn}.") for qn in q_sec_reqs))
+                            or (bool(q_tbl_reqs) and any(f"table {tn}" in sec_low or re.match(rf"^\s*table\s+{re.escape(tn)}\b", txt_head) for tn in q_tbl_reqs))
+                        )
+                        overlap = float(_score_passage_overlap(f"{sec_low} {p.text}", q_tokens)) if q_tokens else 0.0
+                        loc_bonus = 6.0 if req_loc_match else (1.5 if is_table_or_app else 0.0)
+                        return (overlap + loc_bonus, 1.0 if (req_loc_match or is_table_or_app) else 0.0, -p.page)
+
+                    accepted_passages.sort(key=_keep_priority, reverse=True)
                     total_dropped_capped += orig_count - effective_cap
                     accepted_passages = accepted_passages[:effective_cap]
                     accepted_passages.sort(key=lambda p: p.page)

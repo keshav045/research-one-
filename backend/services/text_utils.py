@@ -10,6 +10,7 @@ Provides abbreviation-aware sentence splitting that prevents false splits on:
 import re
 
 _SENTINEL = "\uE000"  # Private use unicode character
+_SPLIT_MARK = "\uE001"
 
 BROKEN_ABBREVIATION = re.compile(
     r"\(\s*(?:e\.g|i\.e)\.?\s*(?=(?:\[\d+\]\s*)?[.!?]?\s*$)", re.IGNORECASE
@@ -71,8 +72,16 @@ def split_into_sentences(text: str) -> list[str]:
     # 4. Protect decimals in numbers like 3.14 or 0.80
     clean = re.sub(r"(?<=\d)\.(?=\d)", _SENTINEL, clean)
 
-    # 5. Split on sentence boundaries: period/question mark/exclamation followed by space and capital/number/quote/citation
-    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])", clean)
+    # 5. Split on sentence boundaries (including closing quotes/parens and inline footnote digits, without splitting before [1] badges or trailing locator+[1] citations)
+    clean = re.sub(
+        r"([.!?][”\"’'\)\]]*(?:\d{1,2})?)\s+"
+        r"(?!\[\d+(?:,\s*\d+)*\])"
+        r"(?!\((?:Appendix\s+)?(?:Section|Sec\.|Table|Figure|Fig\.|Eq\.|p\.|pp\.|page|abstract-supported)[^)]*\)\s*\[\d+(?:,\s*\d+)*\])"
+        r"(?=[A-Z0-9\"'(\[])",
+        rf"\1{_SPLIT_MARK}",
+        clean,
+    )
+    parts = clean.split(_SPLIT_MARK)
 
     # 6. Restore protected periods and clean
     results: list[str] = []

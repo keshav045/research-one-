@@ -119,9 +119,28 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
     prov_suffix = f"   |   Full-Text Share: {ft_share:.0%} / Abstract: {ab_share:.0%}" if (ft_share is not None and ab_share is not None) else ""
 
     created_str = inv.createdAt[:10] if inv.createdAt else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rep_obj = inv.report
+    pub_status_raw = (
+        getattr(rep_obj, "publication_status", None)
+        or (getattr(inv.manifest, "publication_status", None) if getattr(inv, "manifest", None) else None)
+        or ((inv.debug or {}).get("publication_status") if isinstance(inv.debug, dict) else None)
+    )
+    pub_status = str(pub_status_raw).upper() if pub_status_raw else "UNKNOWN"
+    pub_path = (
+        getattr(rep_obj, "publication_path", None)
+        or (getattr(inv.manifest, "publication_path", None) if getattr(inv, "manifest", None) else None)
+        or ((inv.debug or {}).get("publication_path") if isinstance(inv.debug, dict) else None)
+        or "unknown"
+    )
+    stop_reasons = list(
+        getattr(rep_obj, "stop_reasons", None)
+        or (getattr(inv.manifest, "stop_reasons", None) if getattr(inv, "manifest", None) else None)
+        or ((inv.debug or {}).get("stop_reasons") if isinstance(inv.debug, dict) else None)
+        or []
+    )
     meta_line = (
-        f"Date: {created_str}   |   Confidence: {inv.research_confidence}   |   "
-        f"Citation Integrity: {integrity_disp}   |   Papers Analyzed: {inv.papersAnalyzed}{prov_suffix}"
+        f"Date: {created_str}   |   Publication Status: {pub_status} ({pub_path})   |   "
+        f"Confidence: {inv.research_confidence}   |   Citation Integrity: {integrity_disp}   |   Papers: {inv.papersAnalyzed}{prov_suffix}"
     )
     meta_lines = _pdf_wrap(_pdf_safe(meta_line), content_w - 32.0, 8.0) or [_pdf_safe(meta_line)]
     banner_h = max(78.0, 36.0 + len(q_lines) * 12.0 + len(meta_lines) * 11.0 + 12.0)
@@ -161,8 +180,26 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
     y_cursor += banner_h + 18.0
 
     if not inv.report:
-        rect = fitz.Rect(margin, y_cursor, margin + content_w, content_bottom)
-        current_page.insert_textbox(rect, f"Status: {inv.status}\n\nNo synthesized report generated.", fontsize=10)
+        stops_txt = ", ".join(stop_reasons) if stop_reasons else "none recorded"
+        fail_txt = getattr(inv, "failure_reason", None) or "No synthesized report generated."
+        dbg_audit = (inv.debug or {}).get("post_audit") if isinstance(getattr(inv, "debug", None), dict) else None
+        audit_issues = dbg_audit.get("issues", []) if isinstance(dbg_audit, dict) else []
+        issues_txt = ("\nAudit Issues:\n- " + "\n- ".join(audit_issues)) if audit_issues else ""
+        rect = fitz.Rect(margin, y_cursor, margin + content_w, content_bottom - 36)
+        current_page.insert_textbox(
+            rect,
+            _pdf_safe(
+                f"Publication Status: {pub_status} ({pub_path})\n"
+                f"Investigation Status: {inv.status}\n"
+                f"Stop Reason(s): {stops_txt}\n\n"
+                f"Details: {fail_txt}{issues_txt}"
+            ),
+            fontsize=10,
+        )
+        p0 = doc[0]
+        footer_text = f"ResearchLens Autonomous Academic Assistant   |   Publication Status: {pub_status}   |   Page 1 of {len(doc)}"
+        p0.draw_line(fitz.Point(margin, page_h - 32), fitz.Point(page_w - margin, page_h - 32), color=(0.88, 0.90, 0.94), width=0.5)
+        p0.insert_text((margin, page_h - 20), footer_text, fontsize=7.5, fontname="helv", color=(0.55, 0.60, 0.68))
         return doc.tobytes()
 
     rep = inv.report
@@ -227,6 +264,32 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
             f"Final audit accepted {snapshot.semantic_claims_count} supported statements, {snapshot.direct_quotes_count} literal quotations, "
             f"and {snapshot.structured_claims_count} cited data entries."
         )
+
+    render_heading("Publication Diagnostics & Stop Reasons")
+    render_paragraph(
+        f"Publication Status: {pub_status} | Publication Path: {pub_path} | "
+        f"Stop Reason(s): {', '.join(stop_reasons) if stop_reasons else 'none recorded'}."
+    )
+    if pub_status == "FAILED" and getattr(inv, "failure_reason", None):
+        render_paragraph(f"Audit / Publication Failure: {inv.failure_reason}")
+
+    missing_traces = list(getattr(rep, "missing_requirement_traces", None) or [])
+    unresolved_traces = [mt for mt in missing_traces if getattr(mt, "status", "") in ("verified_absence", "unverified", "missing")]
+    if unresolved_traces:
+        render_heading("Missing Requirements & Evidence Gaps")
+        for mt in unresolved_traces:
+            render_paragraph(
+                f"- [{mt.status.upper()} | stage={mt.earliest_failed_stage}] {mt.user_facing_gap or mt.description} "
+                f"(basis={mt.confidence_basis}, retry={mt.retry_outcome})"
+            )
+
+    if getattr(rep, "contradictoryEvidence", "") or getattr(rep, "contradicted_findings", None):
+        render_heading("Conflicting Findings")
+        if rep.contradictoryEvidence:
+            render_paragraph(rep.contradictoryEvidence)
+        for cf in (rep.contradicted_findings or []):
+            if cf and cf != rep.contradictoryEvidence:
+                render_paragraph(f"- {cf}")
 
     if any(cov.dimensions for cov in rep.objective_coverage.values()):
         from .evidence import DIMENSION_LABELS
@@ -300,6 +363,7 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
             parts = (
                 ("Mechanism", mrow.mechanism), ("Reported performance", mrow.reported_result),
                 ("External tools", mrow.external_tools), ("Failure modes", mrow.failure_modes),
+                ("Limitations", getattr(mrow, "limitations", "Not established")),
                 ("Benchmarks in evidence", mrow.benchmark), ("Experimental conditions", mrow.experimental_conditions),
             )
             shown = False

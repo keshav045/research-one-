@@ -337,31 +337,173 @@ _SECTION_RE = re.compile(
     r"(?P<tail>.*)$",
     re.IGNORECASE,
 )
+_NUMBERED_SUBSEC_RE = re.compile(
+    r"^(?P<number>\d+(?:\.\d+)*\.?)\s+(?P<section>Pre-?training(?:\s+BERT)?|Hardware(?:\s+and\s+Schedule)?|[A-Z][A-Za-z0-9\-/ ]{2,45}?)(?=\s+(?:We|Our|This|The|In|To|For|On|As|Unlike)\b|\s*$)\s*(?P<tail>.*)$",
+)
 _SECTION_PROSE_RE = re.compile(r"\b(?:We|Our|This work|This paper|In this)\s+(?=[a-z])")
 
 # High-value body sections to prefer in the passage cap selection
 _BODY_SECTION_KEYWORDS = frozenset(
     ("abstract", "intro", "method", "model", "architect", "framework",
-     "approach", "system", "evaluat", "result", "finding", "conclus", "training")
+     "approach", "system", "evaluat", "result", "finding", "conclus", "training", "hardware")
 )
+
+
+def _section_heading_with_number(line: str) -> Optional[tuple[str, str, Optional[str]]]:
+    """Identify a heading returning (section_title, trailing_body_text, section_number)."""
+    if "|" in line:
+        return None
+    match = _SECTION_RE.match(line)
+    if match:
+        section = match["section"].title()
+        sec_num = (match["number"] or "").strip().rstrip(".") or None
+        if sec_num:
+            sec_parts = [int(x) for x in sec_num.split(".")]
+            if any(p > 15 for p in sec_parts) or sec_parts[0] < 1 or (len(sec_parts) > 1 and sec_parts[1] < 1):
+                return None
+        tail = match["tail"].strip(" :")
+        if not tail:
+            return section, "", sec_num
+        if match["number"]:
+            prose = _SECTION_PROSE_RE.match(tail)
+            if prose:
+                return section, tail, sec_num
+            if len(line) < 100 and not re.search(r"[.!?]$", line):
+                return section, "", sec_num
+        return None
+    m_sub = _NUMBERED_SUBSEC_RE.match(line)
+    if m_sub:
+        sec_num_s = m_sub["number"].strip().rstrip(".")
+        sec_title = m_sub["section"].strip()
+        tail = m_sub["tail"].strip(" :")
+        # Require major section 1..15 and subsection 1..15 (avoid numeric table scores like '18.67 Foo' or '84.0 BERT')
+        sec_parts = [int(x) for x in sec_num_s.split(".")]
+        first_int = sec_parts[0]
+        is_dotted = "." in sec_num_s
+        valid_parts = 1 <= first_int <= 15 and all(1 <= p <= 15 for p in sec_parts[1:])
+        is_top_heading = sec_num_s.isdigit() and 1 <= first_int <= 15 and len(sec_title.split()) <= 5 and not re.search(r"\d", sec_title)
+        if valid_parts and (is_dotted or is_top_heading) and len(sec_title) <= 50 and (not tail or re.match(r"^(?:We|Our|This|The|In|To|For|On|As|Unlike)\b", tail)):
+            if not re.search(r"[.!?]$", sec_title) and (tail or len(line) < 90):
+                norm_title = sec_title if sec_title.isupper() else sec_title.title()
+                return norm_title, tail, sec_num_s
+    return None
 
 
 def _section_heading(line: str) -> Optional[tuple[str, str]]:
     """Identify a heading and preserve any body text on the same PDF line."""
-    match = _SECTION_RE.match(line)
-    if not match:
-        return None
-    section = match["section"].title()
-    tail = match["tail"].strip(" :")
-    if not tail:
-        return section, ""
-    if match["number"]:
-        prose = _SECTION_PROSE_RE.match(tail)
-        if prose:
-            return section, tail
-        if len(line) < 100 and not re.search(r"[.!?]$", line):
-            return section, ""
-    return None
+    res = _section_heading_with_number(line)
+    return (res[0], res[1]) if res else None
+
+
+_TABLE_CAPTION_RE = re.compile(
+    r"^(?:Table|Tablo)\s+(\d+)\b(?:[:.\-\s]+(.*))?$",
+    re.IGNORECASE,
+)
+_TABLE_NUMERIC_ROW_RE = re.compile(
+    r"(?:\b\d+(?:[.,]\d+)?\s*%?){1,}",
+)
+
+
+def _is_tabular_line(line: str) -> bool:
+    """Detect likely table header/row lines (pipe/tab/multi-space separated or numeric score rows)."""
+    s = line.strip()
+    if not s or len(s) > 220:
+        return False
+    if "|" in s or "\t" in s or re.search(r"\S\s{2,}\S", s):
+        return True
+    # Line ending in multiple decimal/integer scores (e.g. 'BM25 68,4 73,6')
+    if re.search(r"[A-Za-zğüşöçıİĞÜŞÖÇ].*\s+\d+(?:[.,]\d+)?%?(?:\s+\d+(?:[.,]\d+)?%?)+$", s):
+        return True
+    return False
+
+
+def _extract_table_blocks_and_prose(content: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """
+    Separate contiguous table blocks (caption + header + rows) from prose paragraphs
+    so table captions and their rows are never split across chunks or dropped.
+    Returns (table_blocks, prose_chunks_placeholder_unused -> list of (kind, text)).
+    """
+    lines = content.split("\n")
+    items: list[tuple[str, str]] = []
+    prose_buf: list[str] = []
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i].strip()
+        cap_match = _TABLE_CAPTION_RE.match(raw_line)
+        if cap_match:
+            if prose_buf:
+                items.append(("prose", "\n".join(prose_buf)))
+                prose_buf = []
+            table_num = cap_match.group(1)
+            table_lines = [raw_line]
+            # Merge bottom-captioned LaTeX table rows that immediately precede 'Table N:'
+            if not prose_buf and items and items[-1][0] == "table_rows":
+                _, prev_rows_txt = items.pop()
+                table_lines = [ln.strip() for ln in prev_rows_txt.splitlines() if ln.strip()] + table_lines
+            j = i + 1
+            blank_gap = 0
+            # Collect contiguous table caption continuation, header, rows, and footnote lines
+            while j < len(lines):
+                nxt = lines[j].strip()
+                if not nxt:
+                    blank_gap += 1
+                    if blank_gap > 1:
+                        break
+                    j += 1
+                    continue
+                nxt_after_j = next((lines[k].strip() for k in range(j + 1, min(len(lines), j + 3)) if lines[k].strip()), "")
+                is_col_hdr_word = bool(re.fullmatch(r"Model|Method|System|Approach|Framework", nxt, re.I) and ("|" in nxt_after_j or any("|" in tl for tl in table_lines)))
+                if _TABLE_CAPTION_RE.match(nxt) or (_section_heading(nxt) and not is_col_hdr_word):
+                    break
+                if (
+                    is_col_hdr_word
+                    or _is_tabular_line(nxt)
+                    or re.match(r"^(?:[*∗†‡§]|Note:|Notes:|Footnote:)", nxt, re.I)
+                    or (len(table_lines) <= 4 and len(nxt) <= 140 and (not nxt.endswith(".") or re.search(r"[†‡*∗]", nxt)))
+                    or (table_lines[-1].rstrip().endswith(("for", "to", "on", "of", "the", "a", "an", "and", ",")) and len(nxt) <= 140)
+                    or (
+                        len(nxt) <= 110
+                        and not nxt.endswith((".", "!", "?"))
+                        and any(
+                            _is_tabular_line(lines[k].strip()) or re.match(r"^(?:[*∗†‡§]|Note:|Notes:|Footnote:)", lines[k].strip(), re.I)
+                            for k in range(j + 1, min(len(lines), j + 3))
+                        )
+                    )
+                ):
+                    table_lines.append(nxt)
+                    blank_gap = 0
+                    j += 1
+                else:
+                    break
+            items.append((f"Table {table_num}", "\n".join(table_lines)))
+            i = j
+            continue
+
+        # Also detect standalone headerless/multi-row numeric table block (at least 2 consecutive tabular rows with numbers)
+        if _is_tabular_line(raw_line) and _TABLE_NUMERIC_ROW_RE.search(raw_line):
+            j = i + 1
+            block = [raw_line]
+            while j < len(lines):
+                nxt = lines[j].strip()
+                if nxt and _is_tabular_line(nxt):
+                    block.append(nxt)
+                    j += 1
+                else:
+                    break
+            if len(block) >= 2 and any(re.search(r"\d+(?:[.,]\d+)?", b) for b in block):
+                if prose_buf:
+                    items.append(("prose", "\n".join(prose_buf)))
+                    prose_buf = []
+                items.append(("table_rows", "\n".join(block)))
+                i = j
+                continue
+
+        prose_buf.append(lines[i])
+        i += 1
+
+    if prose_buf:
+        items.append(("prose", "\n".join(prose_buf)))
+    return [], items
 
 
 def _split_into_paragraphs(text: str) -> list[str]:
@@ -381,6 +523,221 @@ def _chunk_paragraph(para: str, window: int = 3, step: int = 2) -> list[str]:
         if len(chunk) >= 50:
             chunks.append(chunk)
     return chunks
+
+
+def _reconstruct_table_from_words(page: Any, tb: Any) -> list[str]:
+    """Reconstruct pipe-delimited visual table rows inside tb.bbox using PyMuPDF word geometry."""
+    tx0, ty0, tx1, ty1 = tb.bbox
+    words = page.get_text("words", clip=(tx0 - 2, ty0 - 2, tx1 + 2, ty1 + 2)) or []
+    if not words:
+        return []
+    words_sorted = sorted(words, key=lambda w: ((w[1] + w[3]) / 2.0, w[0]))
+    lines: list[list[Any]] = []
+    cur: list[Any] = []
+    cur_y: Optional[float] = None
+    for w in words_sorted:
+        wy = (w[1] + w[3]) / 2.0
+        if cur_y is None or abs(wy - cur_y) <= 3.5:
+            cur.append(w)
+            cur_y = sum((x[1] + x[3]) / 2.0 for x in cur) / len(cur)
+        else:
+            lines.append(sorted(cur, key=lambda x: x[0]))
+            cur = [w]
+            cur_y = wy
+    if cur:
+        lines.append(sorted(cur, key=lambda x: x[0]))
+
+    positioned_rows: list[list[tuple[str, float]]] = []
+    for ln_words in lines:
+        cells: list[tuple[str, float]] = []
+        cell_words = [ln_words[0][4]]
+        prev_x1 = ln_words[0][2]
+        for w in ln_words[1:]:
+            gap = w[0] - prev_x1
+            if gap >= 7.5:
+                cells.append((" ".join(cell_words).strip(), prev_x1))
+                cell_words = [w[4]]
+            else:
+                cell_words.append(w[4])
+            prev_x1 = max(prev_x1, w[2])
+        if cell_words:
+            cells.append((" ".join(cell_words).strip(), prev_x1))
+        positioned_rows.append(cells)
+
+    numeric_cell = re.compile(r"^[-+]?\d+(?:[.,]\d+)?(?:\s*[\u00b7\u00d7]\s*10\^?\d+)?\s*[%*\u2020\u2021]?$")
+    numeric_rows = [
+        row for row in positioned_rows
+        if len(row) >= 2 and re.search(r"[A-Za-z]", row[0][0])
+        and all(numeric_cell.fullmatch(value) for value, _ in row[1:])
+    ]
+    widest = max(numeric_rows, key=len, default=[])
+    column_edges = [edge for _, edge in widest[1:]]
+    formatted_rows = []
+    for row in positioned_rows:
+        if row in numeric_rows and len(column_edges) >= 2 and len(row) < len(widest):
+            aligned = ["-"] * len(column_edges)
+            ambiguous = set()
+            for value, edge in row[1:]:
+                i = min(range(len(column_edges)), key=lambda col: abs(column_edges[col] - edge))
+                if abs(column_edges[i] - edge) > 12 or i in ambiguous:
+                    continue
+                if aligned[i] != "-":
+                    ambiguous.add(i)
+                    aligned[i] = "-"
+                    continue
+                aligned[i] = value
+            if any(value != "-" for value in aligned):
+                formatted_rows.append(" | ".join([row[0][0], *aligned]))
+            continue
+        formatted_rows.append(" | ".join(value for value, _ in row))
+    return formatted_rows
+
+
+def _extract_page_text_with_tables(page: Any) -> str:
+    """
+    Extract reading-order page text while replacing detected ruled tables with clean
+    pipe-delimited rows bound to their nearest top/bottom 'Table N:' caption and footnotes.
+    """
+    raw_text = (page.get_text("text") or "").strip()
+    if not raw_text:
+        return ""
+    if not re.search(r"\b(?:Table|Tablo)\s+\d+", raw_text, re.I) and len(re.findall(r"\b\d+[.,]\d+\b", raw_text)) < 4:
+        return raw_text
+    try:
+        tabs = page.find_tables() if hasattr(page, "find_tables") else None
+    except Exception:
+        tabs = None
+    table_objs = list(tabs.tables) if (tabs and tabs.tables) else []
+    if not table_objs:
+        return raw_text
+
+    valid_tables: list[tuple[Any, list[str]]] = []
+    for tb in table_objs:
+        try:
+            ext = tb.extract() or []
+            flat = " ".join(str(c or "") for r in ext for c in r)
+            if len(ext) >= 2 and any(len(r) >= 2 for r in ext) and re.search(r"\d", flat):
+                row_lines = _reconstruct_table_from_words(page, tb)
+                if len(row_lines) >= 2:
+                    valid_tables.append((tb, row_lines))
+        except Exception:
+            continue
+    if not valid_tables:
+        return (page.get_text("text") or "").strip()
+
+    try:
+        pdict = page.get_text("dict") or {}
+    except Exception:
+        return (page.get_text("text") or "").strip()
+
+    flat_lines: list[tuple[int, float, float, float, float, str]] = []
+    for bi, blk in enumerate(pdict.get("blocks") or []):
+        if blk.get("type", 0) != 0:
+            continue
+        for ln in blk.get("lines") or []:
+            spans = ln.get("spans") or []
+            ltxt = "".join(sp.get("text", "") for sp in spans).strip()
+            if not ltxt:
+                continue
+            lx0, ly0, lx1, ly1 = ln.get("bbox", (0.0, 0.0, 0.0, 0.0))
+            flat_lines.append((bi, lx0, ly0, lx1, ly1, ltxt))
+
+    if not flat_lines:
+        return (page.get_text("text") or "").strip()
+
+    used_line_indices: set[int] = set()
+    table_emissions: list[tuple[int, str]] = []
+
+    for tb, row_lines in valid_tables:
+        tx0, ty0, tx1, ty1 = tb.bbox
+        in_table_indices: list[int] = []
+        for li, (_, lx0, ly0, lx1, ly1, _) in enumerate(flat_lines):
+            cx, cy = (lx0 + lx1) / 2.0, (ly0 + ly1) / 2.0
+            if tx0 - 6 <= cx <= tx1 + 6 and ty0 - 3 <= cy <= ty1 + 3:
+                used_line_indices.add(li)
+                in_table_indices.append(li)
+
+        caption_lines: list[str] = []
+        footnote_lines: list[str] = []
+        cap_indices: list[int] = []
+        best_cap_li: Optional[int] = None
+        best_dist = 999.0
+        for li, (_, lx0, ly0, lx1, ly1, ltxt) in enumerate(flat_lines):
+            if li in used_line_indices:
+                continue
+            if not re.match(r"^(?:Table|Tablo)\s+\d+\b[:.]?", ltxt, re.I):
+                continue
+            h_overlap = min(lx1, tx1) - max(lx0, tx0)
+            if ly1 <= ty0 + 6:
+                vd = ty0 - ly1
+            elif ly0 >= ty1 - 4:
+                vd = ly0 - ty1
+            else:
+                continue
+            if 0 <= vd <= 85 and h_overlap > -80 and vd < best_dist:
+                best_dist = vd
+                best_cap_li = li
+
+        if best_cap_li is not None:
+            _, _, _, _, cy1, ctxt = flat_lines[best_cap_li]
+            used_line_indices.add(best_cap_li)
+            cap_indices.append(best_cap_li)
+            caption_lines.append(ctxt)
+            prev_y1 = cy1
+            for li in range(best_cap_li + 1, len(flat_lines)):
+                if li in used_line_indices:
+                    continue
+                _, nx0, ny0, nx1, ny1, ntxt = flat_lines[li]
+                if ny0 - prev_y1 > 16 or ny0 < prev_y1 - 5:
+                    break
+                if any(t2.bbox[0] - 4 <= (nx0 + nx1) / 2 <= t2.bbox[2] + 4 and t2.bbox[1] - 3 <= (ny0 + ny1) / 2 <= t2.bbox[3] + 3 for t2, _ in valid_tables):
+                    break
+                if re.match(r"^(?:Table|Tablo|Figure)\s+\d+\b|^\d+(?:\.\d+)*\s+[A-Z]", ntxt, re.I):
+                    break
+                is_fn = bool(re.match(r"^(?:[*∗†‡§]|Note:|Notes:|Footnote:)", ntxt, re.I)) or bool(footnote_lines)
+                if is_fn:
+                    footnote_lines.append(ntxt)
+                    used_line_indices.add(li)
+                    prev_y1 = ny1
+                elif caption_lines and not re.search(r"[.!?]$", caption_lines[-1]) and len(ntxt) <= 130:
+                    caption_lines.append(ntxt)
+                    used_line_indices.add(li)
+                    prev_y1 = ny1
+                elif re.search(r"[†‡*∗]", ntxt) or any(("†" in c or "‡" in c or "∗" in c) for c in caption_lines[-1:]):
+                    caption_lines.append(ntxt)
+                    used_line_indices.add(li)
+                    prev_y1 = ny1
+                else:
+                    break
+
+        cap_joined = " ".join(caption_lines).strip()
+        fn_split = re.split(r"(?<!^)(?:\s+|\s*)(?=(?:[†‡*§∗])\s*(?:marks|indicates|denotes|:))", cap_joined)
+        lines_out: list[str] = []
+        if fn_split and fn_split[0].strip():
+            lines_out.append(fn_split[0].strip())
+        lines_out.extend(row_lines)
+        for fextra in fn_split[1:]:
+            if fextra.strip():
+                lines_out.append(fextra.strip())
+        if footnote_lines:
+            lines_out.append(" ".join(footnote_lines).strip())
+
+        anchor_li = min(in_table_indices + cap_indices) if (in_table_indices or cap_indices) else 0
+        table_emissions.append((anchor_li, "\n" + "\n".join(lines_out) + "\n"))
+
+    emissions_by_anchor = {a_li: txt for a_li, txt in table_emissions}
+    out_lines: list[str] = []
+    prev_bi: Optional[int] = None
+    for li, (bi, _, _, _, _, ltxt) in enumerate(flat_lines):
+        if li in emissions_by_anchor:
+            out_lines.append(emissions_by_anchor[li])
+        if li in used_line_indices:
+            continue
+        if prev_bi is not None and bi != prev_bi:
+            out_lines.append("")
+        out_lines.append(ltxt)
+        prev_bi = bi
+    return "\n".join(out_lines).strip()
 
 
 def _extract_raw_pages(pdf_bytes: bytes, max_doc_pages: int) -> tuple[list[str], int, list[str], Optional[str]]:
@@ -404,7 +761,7 @@ def _extract_raw_pages(pdf_bytes: bytes, max_doc_pages: int) -> tuple[list[str],
         if total_pages == 0:
             return [], 0, ["empty_pdf"], "empty_pdf"
         for p_no in range(total_pages):
-            page_raw_texts.append((doc[p_no].get_text("text") or "").strip())
+            page_raw_texts.append(_extract_page_text_with_tables(doc[p_no]))
 
         # Optional OCR fallback when enabled and text yield is near-zero
         text_chars = sum(len(t) for t in page_raw_texts)
@@ -497,35 +854,92 @@ def _extract_passages_with_diagnostics(
 
         passages: list[PaperPassage] = []
         current_section = "Introduction"
+        current_sec_num: Optional[str] = None
         passage_seq = 1
         in_references = False
 
-        # Per-page extraction
+        # Per-page extraction: do NOT abort later Appendix/Table pages after References
         for page_num, raw_text in enumerate(page_raw_texts, start=1):
-            if in_references:
-                break
 
-            raw_lines = raw_text.split("\n")
+            raw_lines_raw = raw_text.split("\n")
+            # Join standalone section numbers ('3', '3.1', '5.2') separated by newline from their heading title
+            raw_lines: list[str] = []
+            li_idx = 0
+            while li_idx < len(raw_lines_raw):
+                cur_s = raw_lines_raw[li_idx].strip()
+                m_num_only = re.fullmatch(r"(\d+(?:\.\d+)*|[A-Z]\.\d+)\.?", cur_s)
+                if m_num_only and li_idx + 1 < len(raw_lines_raw):
+                    nxt_pos = li_idx + 1
+                    while nxt_pos < len(raw_lines_raw) and nxt_pos <= li_idx + 2 and not raw_lines_raw[nxt_pos].strip():
+                        nxt_pos += 1
+                    if nxt_pos < len(raw_lines_raw):
+                        nxt_s = raw_lines_raw[nxt_pos].strip()
+                        sec_n = m_num_only.group(1)
+                        is_dotted_n = "." in sec_n
+                        is_plain_int_n = sec_n.isdigit() and 1 <= int(sec_n) <= 20
+                        valid_next_title = (
+                            bool(re.match(r"^[A-Z]", nxt_s))
+                            and not re.search(r"[.!?]$|[,;:=()]", nxt_s)
+                            and not re.match(r"^(?:Table|Figure|Appendix\s+\d+)\b", nxt_s, re.I)
+                            and (
+                                (is_dotted_n and len(nxt_s) <= 75 and len(nxt_s.split()) <= 8)
+                                or (is_plain_int_n and len(nxt_s) <= 55 and len(nxt_s.split()) <= 6)
+                            )
+                        )
+                        if valid_next_title:
+                            raw_lines.append(f"{cur_s} {nxt_s}")
+                            li_idx = nxt_pos + 1
+                            continue
+                raw_lines.append(raw_lines_raw[li_idx])
+                li_idx += 1
+
             cleaned_parts: list[str] = []
-            sections = [(current_section, cleaned_parts)]
+            sections: list[tuple[str, Optional[str], list[str]]] = [(current_section, current_sec_num, cleaned_parts)]
             prev_was_blank = False
 
-            for line in raw_lines:
-                l_str = line.strip()
+            for r_idx_line, line in enumerate(raw_lines):
+                l_str = re.sub(
+                    r"\barXiv:\d{4}\.\d+(?:v\d+)?\s+\[[^\]]+\]\s+\d{1,2}\s+[A-Za-z]+\s+\d{4}\b",
+                    "",
+                    line.strip(),
+                ).strip()
 
                 if l_str in bad_headers or l_str in bad_footers:
                     continue
 
-                heading = _section_heading(l_str)
-                if heading:
-                    current_section, l_str = heading
+                nxt_nonempty = next((raw_lines[k].strip() for k in range(r_idx_line + 1, min(len(raw_lines), r_idx_line + 3)) if raw_lines[k].strip()), "")
+                in_table_hdr = bool(l_str and re.fullmatch(r"Model|Method|System|Approach|Framework", l_str, re.I) and ("|" in nxt_nonempty or any("|" in ln or _TABLE_CAPTION_RE.match(ln) for ln in cleaned_parts[-3:])))
+                heading_full = _section_heading_with_number(l_str) if (l_str and not in_table_hdr) else None
+                if heading_full:
+                    new_sec, l_str, new_sec_num = heading_full
+                    current_section = new_sec
+                    if new_sec_num is not None:
+                        current_sec_num = new_sec_num
+                    elif new_sec.lower().startswith(("abstract", "introduction", "related work", "background", "discussion", "conclusion", "future work", "references", "bibliography", "appendix")):
+                        current_sec_num = None
+                    elif current_sec_num and "." in current_sec_num:
+                        current_sec_num = current_sec_num.split(".")[0]
                     if current_section in ("References", "Bibliography"):
                         in_references = True
-                        break
+                        continue
+                    if current_section.lower().startswith("appendix") or re.match(r"^(?:Table\s+[A-Z]\d+|Appendix)\b", l_str, re.I):
+                        in_references = False
+                    if in_references:
+                        continue
                     cleaned_parts = []
-                    sections.append((current_section, cleaned_parts))
+                    sections.append((current_section, current_sec_num, cleaned_parts))
                     prev_was_blank = True
                     if not l_str:
+                        continue
+                elif in_references:
+                    if re.match(r"^(?:Appendix(?:\s+[A-Z0-9]+)?|Supplementary\s+(?:Material|Tables?|Appendix)|Table\s+[A-Z]\d+)\b", l_str, re.I):
+                        in_references = False
+                        current_section = "Appendix"
+                        current_sec_num = None
+                        cleaned_parts = []
+                        sections.append((current_section, current_sec_num, cleaned_parts))
+                        prev_was_blank = True
+                    else:
                         continue
 
                 if not l_str:
@@ -548,42 +962,74 @@ def _extract_passages_with_diagnostics(
                 prev_was_blank = False
 
             text_by_section = [
-                (name, re.sub(r"\b([a-zA-Z]{2,})-\s+([a-z]{2,})\b", r"\1\2", "\n".join(lines)))
-                for name, lines in sections if lines
+                (name, sec_num, re.sub(r"\b([a-zA-Z]{2,})-\s+([a-z]{2,})\b", r"\1\2", "\n".join(lines)))
+                for name, sec_num, lines in sections if lines
             ]
-            flat_page_text = " ".join(" ".join(content.split()) for _, content in text_by_section)
+            flat_page_text = " ".join(" ".join(content.split()) for _, _, content in text_by_section)
             section_offset = 0
-            for section, content in text_by_section:
+            for section, sec_num, content in text_by_section:
                 char_cursor = section_offset
                 section_offset += len(" ".join(content.split())) + 1
-                chunks = [chunk for para in _split_into_paragraphs(content) for chunk in _chunk_paragraph(para)]
-                for chunk in chunks:
-                    anchor_snippet = chunk[:48]
-                    pos = flat_page_text.find(anchor_snippet, char_cursor, section_offset)
-                    if pos < 0:
-                        pos = char_cursor
-                    c_start = pos
-                    c_end = min(len(flat_page_text), pos + len(chunk))
-                    passages.append(
-                        PaperPassage(
-                            id=f"{paper_id}-p{passage_seq}",
-                            paper_id=paper_id,
-                            page=page_num,
-                            section=section,
-                            text=chunk,
-                            embedding_idx=passage_seq - 1,
-                            source_kind="pdf",
-                            char_start=c_start,
-                            char_end=c_end,
-                            document_hash=doc_hash,
-                            extraction_warnings=list(meta["warnings"]),
+                _, structured_items = _extract_table_blocks_and_prose(content)
+                for item_kind, item_text in structured_items:
+                    if item_kind != "prose":
+                        non_empty_tbl_lines = [ln.strip() for ln in item_text.splitlines() if ln.strip()]
+                        table_chunk = "\n".join(non_empty_tbl_lines) if ("|" in item_text or len(non_empty_tbl_lines) >= 2 and any(re.search(r"\d+(?:[.,]\d+)?", ln) for ln in non_empty_tbl_lines[1:])) else " | ".join(non_empty_tbl_lines)
+                        if len(table_chunk) >= 15:
+                            tbl_sec = item_kind if item_kind.startswith("Table ") else section
+                            pos = flat_page_text.find(table_chunk[:36], char_cursor, section_offset)
+                            if pos < 0:
+                                pos = char_cursor
+                            passages.append(
+                                PaperPassage(
+                                    id=f"{paper_id}-p{passage_seq}",
+                                    paper_id=paper_id,
+                                    page=page_num,
+                                    section=tbl_sec,
+                                    section_number=sec_num,
+                                    text=table_chunk,
+                                    embedding_idx=passage_seq - 1,
+                                    source_kind="pdf",
+                                    char_start=pos,
+                                    char_end=min(len(flat_page_text), pos + len(table_chunk)),
+                                    document_hash=doc_hash,
+                                    extraction_warnings=list(meta["warnings"]),
+                                )
+                            )
+                            passage_seq += 1
+                            char_cursor = max(char_cursor, pos)
+                        continue
+
+                    chunks = [chunk for para in _split_into_paragraphs(item_text) for chunk in _chunk_paragraph(para)]
+                    for chunk in chunks:
+                        anchor_snippet = chunk[:48]
+                        pos = flat_page_text.find(anchor_snippet, char_cursor, section_offset)
+                        if pos < 0:
+                            pos = char_cursor
+                        c_start = pos
+                        c_end = min(len(flat_page_text), pos + len(chunk))
+                        passages.append(
+                            PaperPassage(
+                                id=f"{paper_id}-p{passage_seq}",
+                                paper_id=paper_id,
+                                page=page_num,
+                                section=section,
+                                section_number=sec_num,
+                                text=chunk,
+                                embedding_idx=passage_seq - 1,
+                                source_kind="pdf",
+                                char_start=c_start,
+                                char_end=c_end,
+                                document_hash=doc_hash,
+                                extraction_warnings=list(meta["warnings"]),
+                            )
                         )
-                    )
-                    passage_seq += 1
-                    char_cursor = max(char_cursor, c_start)
+                        passage_seq += 1
+                        char_cursor = max(char_cursor, c_start)
 
         max_passages = getattr(settings, "MAX_PASSAGES_PER_PAPER", 25)
-        if max_passages > 0 and len(passages) > max_passages:
+        extract_cap = max(max_passages * 6, 150) if max_passages > 0 else 0
+        if extract_cap > 0 and len(passages) > extract_cap:
             _info_re = re.compile(
                 r"\b(?:propos|achiev|reduc|increas|improv|outperform|introduc|demonstrat|"
                 r"evaluat|model|architect|attent|layer|param|loss|accurac|speed|latenc|"
@@ -593,13 +1039,31 @@ def _extract_passages_with_diagnostics(
 
             def _passage_value(p: PaperPassage) -> float:
                 sec = (p.section or "").lower()
-                sec_weight = 2.0 if any(k in sec for k in _BODY_SECTION_KEYWORDS) else 1.0
+                txt_l = p.text or ""
+                has_table_structure = "|" in txt_l or bool(re.search(r"\btable\s+[a-z]\d+\b", txt_l, re.I))
+                is_table_p = (sec.startswith("table") or bool(_TABLE_CAPTION_RE.match(txt_l.strip()))) and has_table_structure
+                is_appendix_p = "appendix" in sec or bool(re.search(r"\bappendix\b|\btable\s+[a-z]\d+\b", txt_l, re.I))
+                is_empirical_app = is_appendix_p and bool(re.search(
+                    r"\b(?:does not report|did not report|no per-method|metric|accuracy|f1|bleu|kwh|runtime|latency|parameters?)\b|\d+(?:\.\d+)?\s*%",
+                    txt_l,
+                    re.I,
+                ))
+                if is_table_p and is_appendix_p:
+                    sec_weight = 4.0
+                elif is_table_p:
+                    sec_weight = 3.5
+                elif is_empirical_app:
+                    sec_weight = 2.0
+                elif is_appendix_p:
+                    sec_weight = 1.2
+                else:
+                    sec_weight = 2.0 if any(k in sec for k in _BODY_SECTION_KEYWORDS) else 1.0
                 kw_count = len(_info_re.findall(p.text))
-                page_decay = math.sqrt(max(1, p.page))
+                page_decay = 1.0 if is_table_p else math.sqrt(max(1, p.page))
                 return sec_weight * (kw_count + 1.0) / page_decay
 
             passages.sort(key=_passage_value, reverse=True)
-            passages = passages[:max_passages]
+            passages = passages[:extract_cap]
             passages.sort(key=lambda p: (p.page, p.id))
             for idx, p in enumerate(passages):
                 p.embedding_idx = idx
@@ -897,7 +1361,12 @@ async def extract_paper_passages_with_record(paper: Paper) -> tuple[list[PaperPa
 
             doc_hash = dl.get("document_hash") or hashlib.sha256(pdf_bytes).hexdigest()
             last_hash = doc_hash
-            passages, parse_meta = _extract_passages_with_diagnostics(paper.id, pdf_bytes, document_hash=doc_hash)
+            passages, parse_meta = await asyncio.to_thread(
+                _extract_passages_with_diagnostics,
+                paper.id,
+                pdf_bytes,
+                document_hash=doc_hash,
+            )
             last_pages = parse_meta.get("page_count", 0)
             last_chars = parse_meta.get("text_chars", 0)
             all_warnings.extend(parse_meta.get("warnings") or [])
