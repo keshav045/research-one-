@@ -287,7 +287,6 @@ class S2RateLimiter:
 
 _s2_limiter = S2RateLimiter()
 _last_arxiv_call_time = 0.0
-_oa_cooldown_until = 0.0
 _retrieval_state_lock = threading.Lock()
 
 
@@ -305,7 +304,6 @@ class _RetrievalState:
     s2_calls: list[dict] = field(default_factory=list)
     status: dict[str, str] = field(default_factory=lambda: dict.fromkeys(_empty_provider_telemetry(), "PENDING"))
     s2_rate_limited: int = 0
-    oa_rate_limited: int = 0
     telemetry: dict[str, dict[str, Any]] = field(default_factory=_empty_provider_telemetry)
 
 
@@ -368,16 +366,6 @@ def _record_provider_rate_limit(provider: str, retry_after_sec: Optional[float] 
         state.status[provider] = "RATE_LIMITED"
         if provider == "Semantic Scholar":
             state.s2_rate_limited += 1
-        elif provider == "OpenAlex":
-            global _oa_cooldown_until
-            state.oa_rate_limited += 1
-            if retry_after_sec is None:
-                cooldown = 60.0
-            elif float(retry_after_sec) < 1.0:
-                cooldown = max(0.0, float(retry_after_sec))
-            else:
-                cooldown = min(float(retry_after_sec), 300.0)
-            _oa_cooldown_until = max(_oa_cooldown_until, time.monotonic() + cooldown)
 
 
 def _record_retrieval_error(err: str) -> None:
@@ -403,14 +391,6 @@ def _record_s2_rate_limited(retry_after_sec: Optional[float] = None) -> None:
 
 def get_s2_rate_limited_count() -> int:
     return _retrieval_state.get().s2_rate_limited
-
-
-def get_oa_rate_limited_count() -> int:
-    return _retrieval_state.get().oa_rate_limited
-
-
-def _is_oa_cooldown_active() -> bool:
-    return time.monotonic() < _oa_cooldown_until
 
 
 def set_source_status(source: str, status: str) -> None:
@@ -457,16 +437,13 @@ def summarize_source_status(statuses: Optional[dict[str, str]] = None) -> str:
 
 
 def reset_retrieval_session() -> None:
-    global _oa_cooldown_until
     with _retrieval_state_lock:
-        _oa_cooldown_until = 0.0
         state = _retrieval_state.get()
         empty = _RetrievalState()
         state.errors = empty.errors
         state.s2_calls = empty.s2_calls
         state.status = empty.status
         state.s2_rate_limited = empty.s2_rate_limited
-        state.oa_rate_limited = empty.oa_rate_limited
         state.telemetry = empty.telemetry
 
 
@@ -1170,9 +1147,6 @@ async def _fetch_openalex_query(query: str, limit: int = 50) -> list[Paper]:
     _record_provider_event("OpenAlex", "cache_misses")
     if offline_evaluation.get():
         return []
-    if get_oa_rate_limited_count() > 0 or _is_oa_cooldown_active():
-        _record_provider_rate_limit("OpenAlex", retry_after_sec=None)
-        return []
     _record_provider_event("OpenAlex", "requests")
     filter_val = getattr(settings, "OPENALEX_FIELD_FILTER", "")
     params = {
@@ -1262,7 +1236,7 @@ async def enrich_papers_with_openalex(papers: list[Paper]) -> list[Paper]:
             if key_url not in doi_filter_urls:
                 doi_filter_urls.append(key_url)
 
-    if not lookup_map or get_oa_rate_limited_count() > 0 or _is_oa_cooldown_active():
+    if not lookup_map:
         return papers
 
     email = getattr(settings, "OPENALEX_EMAIL", "researchlens.tool@gmail.com")
@@ -1283,9 +1257,6 @@ async def enrich_papers_with_openalex(papers: list[Paper]) -> list[Paper]:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(OPENALEX_API, params=params, headers=headers)
-                if resp.status_code == 429:
-                    _record_provider_rate_limit("OpenAlex", retry_after_sec=_parse_retry_after(resp.headers.get("Retry-After")))
-                    return papers
                 if resp.status_code == 200:
                     for w in resp.json().get("results", []):
                         c_count = w.get("cited_by_count") or 0
@@ -1339,9 +1310,6 @@ async def enrich_papers_with_openalex(papers: list[Paper]) -> list[Paper]:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(OPENALEX_API, params=params, headers=headers)
-                if resp.status_code == 429:
-                    _record_provider_rate_limit("OpenAlex", retry_after_sec=_parse_retry_after(resp.headers.get("Retry-After")))
-                    return papers
                 if resp.status_code == 200:
                     for w in resp.json().get("results", []):
                         c_count = w.get("cited_by_count") or 0
@@ -1434,26 +1402,17 @@ async def retrieve_candidate_papers(
                 if q not in openalex_queries:
                     openalex_queries.append(q)
 
-            selected_oa_queries = openalex_queries[:6]
-            if selected_oa_queries:
-                # Probe first query sequentially so a 429 sets cooldown cleanly without bursting 6 parallel calls
-                first_res = await _fetch_openalex_query(selected_oa_queries[0], limit=35)
-                if first_res:
-                    openalex_candidates.extend(first_res)
-                if get_oa_rate_limited_count() == 0 and not _is_oa_cooldown_active() and len(selected_oa_queries) > 1:
-                    openalex_tasks = [_fetch_openalex_query(oq, limit=35) for oq in selected_oa_queries[1:]]
-                    openalex_results = await asyncio.gather(*openalex_tasks, return_exceptions=True)
-                    for r in openalex_results:
-                        if isinstance(r, list):
-                            openalex_candidates.extend(r)
-                        elif isinstance(r, (asyncio.TimeoutError, httpx.TimeoutException)):
-                            _record_provider_timeout("OpenAlex")
-                        elif isinstance(r, Exception):
-                            _record_provider_event("OpenAlex", "errors")
-            if get_oa_rate_limited_count() > 0:
-                set_source_status("OpenAlex", "RATE_LIMITED")
-            else:
-                record_search_status("OpenAlex", openalex_candidates, previous_errors)
+            openalex_tasks = [_fetch_openalex_query(oq, limit=35) for oq in openalex_queries[:6]]
+            if openalex_tasks:
+                openalex_results = await asyncio.gather(*openalex_tasks, return_exceptions=True)
+                for r in openalex_results:
+                    if isinstance(r, list):
+                        openalex_candidates.extend(r)
+                    elif isinstance(r, (asyncio.TimeoutError, httpx.TimeoutException)):
+                        _record_provider_timeout("OpenAlex")
+                    elif isinstance(r, Exception):
+                        _record_provider_event("OpenAlex", "errors")
+            record_search_status("OpenAlex", openalex_candidates, previous_errors)
         else:
             set_source_status("OpenAlex", "NOT_USED")
 

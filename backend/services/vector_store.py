@@ -124,7 +124,7 @@ class VectorStore:
                     sec = (passage.section or "").strip().lower()
                     if sec in NONBODY_SECTIONS or any(sec.startswith(nb) for nb in NONBODY_SECTIONS):
                         is_empirical_appendix = ("appendix" in sec) and bool(
-                            re.search(r"\btable\b|\|\s*[-+\d]|\b\d+(?:\.\d+)?\s*(?:%|(?:kwh|ms|s|f1)\b)", passage.text or "", re.I)
+                            re.search(r"\btable\b|\|\s*[-+\d]|\b\d+(?:\.\d+)?\s*(?:%|kwh|ms|s|f1)\b", passage.text or "", re.I)
                         )
                         if not is_empirical_appendix:
                             total_skipped_nonbody += 1

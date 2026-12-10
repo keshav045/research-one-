@@ -794,42 +794,6 @@ def _extract_premise_for_citation(cit: Any, target_hint: str = "") -> str:
             reverse=True,
         )[:4]
         excerpt = " | ".join(list(dict.fromkeys([*header_lines, *scored_body])))
-        try:
-            from .evidence import _parse_structured_table_passage
-            parsed_tbl = _parse_structured_table_passage(
-                getattr(cit, "paperId", "") or "paper",
-                int(getattr(cit, "page", 0) or 0),
-                passage,
-            )
-            tbl_num = parsed_tbl.get("table_num") or "1"
-            tbl_page = parsed_tbl.get("page") or getattr(cit, "page", 0) or 0
-            hdrs = parsed_tbl.get("headers") or []
-            prose_bits: list[str] = []
-            if hdrs and re.search(r"\breports?\s+columns\b", hint, re.I):
-                prose_bits.append(f"Table {tbl_num} reports columns {', '.join(hdrs)}.")
-            tbl_rows = parsed_tbl.get("rows") or []
-            if tbl_rows:
-                def _parsed_row_score(row: dict[str, Any]) -> tuple[int, int]:
-                    row_blob = f"{row.get('method', '')} {' '.join(str(c.get('value', '')) + ' ' + str(c.get('dataset', '')) + ' ' + str(c.get('metric', '')) for c in row.get('cells', []))}".lower()
-                    row_nums = set(re.findall(r"\d+(?:\.\d+)?", row_blob))
-                    row_words = set(re.findall(r"[a-z0-9.]+", row_blob))
-                    return (len(hint_nums & row_nums), len(hint_words & row_words))
-
-                top_rows = sorted(tbl_rows, key=_parsed_row_score, reverse=True)[:3]
-                for tr in top_rows:
-                    c_parts = []
-                    for cell in tr.get("cells") or []:
-                        unit_p = cell["unit"] if cell.get("unit") == "%" else (f" {cell['unit']}" if cell.get("unit") and cell["unit"] != "score" else "")
-                        ds_p = f" on {cell['dataset']}" if cell.get("dataset") else ""
-                        c_parts.append(f"{cell['value']}{unit_p} {cell['metric']}{ds_p}")
-                    if c_parts:
-                        prose_bits.append(
-                            f"In Table {tbl_num} (page {tbl_page}), {tr.get('method', '')} achieves {' and '.join(c_parts)}."
-                        )
-            if prose_bits:
-                excerpt = f"{excerpt} {' '.join(prose_bits)}"
-        except Exception:
-            pass
         excerpt = re.sub(r"\b(\d+(?:\.\d+)?)M\b", r"\1M (\1 million)", excerpt)
         excerpt = re.sub(r"\b(\d+(?:\.\d+)?)B\b", r"\1B (\1 billion)", excerpt)
         return excerpt
@@ -857,14 +821,9 @@ def _extract_premise_for_citation(cit: Any, target_hint: str = "") -> str:
     excerpt = re.sub(r"\b(\d+(?:\.\d+)?)B\b", r"\1B (\1 billion)", excerpt)
     sec_num = getattr(cit, "section_number", None)
     sec_name = getattr(cit, "section", None) or ""
-    cit_page = getattr(cit, "page", None)
-    loc_tags: list[str] = []
     if sec_num and re.search(r"\b(?:section|sec\.?)\s+" + re.escape(str(sec_num)), hint, re.I):
-        loc_tags.append(f"Section {sec_num} ({sec_name})" if sec_name else f"Section {sec_num}")
-    if cit_page and re.search(r"\bpage\s+" + re.escape(str(cit_page)) + r"\b", hint, re.I):
-        loc_tags.append(f"page {cit_page}")
-    if loc_tags:
-        excerpt = f"[{', '.join(loc_tags)}] {excerpt}"
+        sec_tag = f"Section {sec_num} ({sec_name})" if sec_name else f"Section {sec_num}"
+        excerpt = f"[{sec_tag}] {excerpt}"
     authors = (getattr(cit, "authors", "") or "").strip()
     if authors and re.search(r"\b(?:we|our|us)\b", excerpt, re.I) and (
         re.search(r"\b(?:authors?|et\s+al)\b", hint, re.I)
@@ -954,43 +913,11 @@ def contextual_report_premise(premise: str, hypothesis: str, src_tags: list[str]
 
 def _report_claim_body(txt: str, c_obj: Any) -> str:
     t = " ".join(txt.casefold().split()).rstrip(". ")
-    t = re.sub(r"\s*::\s*", " :: ", t)
-    # Strip trailing parenthetical locator(s) only when every present locator agrees with citation metadata.
-    locator = re.search(r"\s*\(([^()]{3,60})\)$", t)
+    # Strip a trailing locator only when it agrees with the citation metadata.
+    locator = re.search(r"\s*\((?P<kind>section|page)\s+(?P<num>\d+(?:\.\d+)?)\)$", t)
     if locator:
-        loc_inner = locator.group(1).strip()
-        loc_parts = [p.strip() for p in loc_inner.split(",")]
-        actual_sec = str(getattr(c_obj, "section_number", None) or "").strip().lower()
-        actual_page = str(getattr(c_obj, "page", None) or "").strip().lower()
-        actual_blob = f"{getattr(c_obj, 'section', '')} {getattr(c_obj, 'claim', '')} {getattr(c_obj, 'passage', '')}".lower()
-        all_ok = True
-        matched_any = False
-        for part in loc_parts:
-            m_sec = re.fullmatch(r"(?:section|sec\.?)\s+(\d+(?:\.\d+)?)", part)
-            m_pg = re.fullmatch(r"page\s+(\d+)", part)
-            m_tbl = re.fullmatch(r"(?:appendix\s+)?table\s+([a-z]?\d+)", part)
-            if m_sec:
-                if actual_sec == m_sec.group(1):
-                    matched_any = True
-                else:
-                    all_ok = False
-                    break
-            elif m_pg:
-                if actual_page == m_pg.group(1):
-                    matched_any = True
-                else:
-                    all_ok = False
-                    break
-            elif m_tbl:
-                if f"table {m_tbl.group(1)}" in actual_blob:
-                    matched_any = True
-                else:
-                    all_ok = False
-                    break
-            else:
-                all_ok = False
-                break
-        if matched_any and all_ok:
+        actual = getattr(c_obj, "section_number" if locator["kind"] == "section" else "page", None)
+        if str(actual) == locator["num"]:
             t = t[:locator.start()].strip()
     t = re.sub(r"^(?:we|our\s+work|the\s+authors|this\s+study|this\s+paper)\s+", "", t).strip()
     auth_raw = (getattr(c_obj, "authors", "") or "").lower()
@@ -1000,7 +927,6 @@ def _report_claim_body(txt: str, c_obj: Any) -> str:
             t = m_lead.group(2).strip()
     return t
 
-
 def matches_verified_report_claim(hypothesis: str, citation: Any) -> bool:
     if citation.status != CitationStatus.VERIFIED or citation.support_type == "quote":
         return False
@@ -1008,21 +934,10 @@ def matches_verified_report_claim(hypothesis: str, citation: Any) -> bool:
 
     source_claim = strip_internal_pdf_citations(citation.claim)
     target = _report_claim_body(hypothesis, citation)
-    if not target:
-        return False
-    candidates = {
+    return bool(target) and target in {
         _report_claim_body(source_claim, citation),
         _report_claim_body(_normalize_third_person_claim(source_claim, citation), citation),
     }
-    if target in candidates:
-        return True
-    # Also match exact column-schema summaries when writer omits the truncated caption note (e.g. "(Table 2: ...)")
-    if re.match(r"^table\s+\d+\s+reports\s+columns\b", target):
-        stripped_cands = {re.sub(r"\s*\((?:appendix\s+)?table\s+\d+:[^)]*\)\s*$", "", c).strip() for c in candidates}
-        stripped_target = re.sub(r"\s*\((?:appendix\s+)?table\s+\d+:[^)]*\)\s*$", "", target).strip()
-        if stripped_target and stripped_target in stripped_cands:
-            return True
-    return False
 
 
 def verified_table_differences(citations: list[Citation]) -> dict[str, list[Citation]]:

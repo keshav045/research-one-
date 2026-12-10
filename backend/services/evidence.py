@@ -508,59 +508,28 @@ def _reconstruct_split_table_passages(
     passages: list[tuple[PassageRecord, float]],
 ) -> list[tuple[PassageRecord, float]]:
     """
-    Merge split table passages where passage i names a table caption/headers
-    and an adjacent passage in the same paper (same/next page) contains its numeric rows.
-    Works regardless of whether passages arrive in similarity order or document order.
+    Merge split table passages where passage i names a table (e.g. paper-1-p73)
+    and adjacent passage i+1 on the same page contains its numeric rows (paper-1-p74).
     """
     if len(passages) < 2:
         return passages
-
-    def _is_caption_header_only(text: str) -> Optional[re.Match[str]]:
-        t = (text or "").strip()
-        if not t:
-            return None
-        lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-        cap_m = _TABLE_CAP_LINE_RE.match(lines[0])
-        if not cap_m:
-            return None
-        tail = "\n".join(lines[1:])
-        has_row_numbers = bool(re.search(r"\|\s*[-+]?\d+(?:[.,]\d+)?\b|\b\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?", tail))
-        return None if has_row_numbers else cap_m
-
-    consumed: set[int] = set()
     merged: list[tuple[PassageRecord, float]] = []
+    skip_next = False
     for i, (rec, sc) in enumerate(passages):
-        if i in consumed:
+        if skip_next:
+            skip_next = False
             continue
         t_cur = (rec.passage.text or "").strip()
-        cap_m = _is_caption_header_only(t_cur)
-        if cap_m is not None:
-            best_j: Optional[int] = None
-            cur_page = rec.passage.page or 0
-            cur_sec = (rec.passage.section or "").strip().lower()
-            for j, (cand_rec, _) in enumerate(passages):
-                if j == i or j in consumed or cand_rec.paper_id != rec.paper_id:
-                    continue
-                t_nxt = (cand_rec.passage.text or "").strip()
-                cand_first = t_nxt.splitlines()[0].strip() if t_nxt else ""
-                if _TABLE_CAP_LINE_RE.match(cand_first):
-                    continue
-                cand_page = cand_rec.passage.page or 0
-                page_gap = cand_page - cur_page
-                same_sec = bool(cur_sec and cur_sec == (cand_rec.passage.section or "").strip().lower())
-                if not ((0 <= page_gap <= 1) or (same_sec and abs(page_gap) <= 1)):
-                    continue
-                has_rows = bool(re.search(r"\|\s*[-+]?\d+(?:[.,]\d+)?\b|\d+(?:[.,]\d+)?", t_nxt))
-                if has_rows and (best_j is None or j == i + 1):
-                    best_j = j
-                    if j == i + 1:
-                        break
-            if best_j is not None:
-                nxt_rec, nxt_sc = passages[best_j]
-                t_nxt = (nxt_rec.passage.text or "").strip()
+        is_cap_only = bool(_TABLE_CAP_LINE_RE.match(t_cur)) and not re.search(r"\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?", t_cur)
+        if is_cap_only and i + 1 < len(passages):
+            nxt_rec, nxt_sc = passages[i + 1]
+            t_nxt = (nxt_rec.passage.text or "").strip()
+            same_paper_page = (rec.paper_id == nxt_rec.paper_id) and (abs((rec.passage.page or 0) - (nxt_rec.passage.page or 0)) <= 1)
+            has_rows = bool(re.search(r"\d+(?:[.,]\d+)?", t_nxt))
+            if same_paper_page and has_rows:
                 combined_passage = rec.passage.model_copy(update={
                     "text": f"{t_cur}\n{t_nxt}",
-                    "section": f"Table {cap_m.group(1)}",
+                    "section": f"Table {_TABLE_CAP_LINE_RE.match(t_cur).group(1)}",
                 })
                 combined_rec = PassageRecord(
                     paper_id=rec.paper_id,
@@ -568,10 +537,8 @@ def _reconstruct_split_table_passages(
                     passage=combined_passage,
                 )
                 merged.append((combined_rec, max(sc, nxt_sc)))
-                consumed.add(i)
-                consumed.add(best_j)
+                skip_next = True
                 continue
-        consumed.add(i)
         merged.append((rec, sc))
     return merged
 
@@ -1281,8 +1248,7 @@ def extract_and_verify_evidence_with_records(
         table_context_by_paper: dict[tuple[str, str], dict[str, Any]] = {}
         for vs_rec in sorted(getattr(vector_store, "records", []), key=lambda r: (r.paper_id, r.passage.page)):
             vt = clean_hyphenated_breaks(vs_rec.passage.text or "")
-            vt_first = vt.strip().splitlines()[0].strip() if vt.strip() else ""
-            cap_m_pre = _TABLE_CAP_LINE_RE.match(vt_first)
+            cap_m_pre = _TABLE_CAP_LINE_RE.match(vt.strip())
             if cap_m_pre and not re.search(r"\bcontinued\b", vt[:160], re.I):
                 pre_parsed = _parse_structured_table_passage(vs_rec.paper_id, vs_rec.passage.page, vt, vs_rec.passage.id)
                 t_num_pre = str(cap_m_pre.group(1)).upper()

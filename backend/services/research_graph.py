@@ -1167,8 +1167,6 @@ async def write_report_node(state: ResearchState) -> Dict[str, Any]:
     anchor_rule = anchor_debug.get("anchor_rule", "none")
 
     debug_info["objectives"] = state.get("objectives") or debug_info.get("objectives") or []
-    if state.get("intent"):
-        debug_info["intent"] = state["intent"]
     ev_recs_state = list(state.get("evidence_records") or [])
     debug_info["evidence_records"] = ev_recs_state
     debug_info["anchor_by_objective"] = state.get("anchor_by_objective") or {}
@@ -1659,24 +1657,17 @@ def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite
     has_enough_global = verified_count >= min_required
     objectives = state.get("objectives") or []
     missing_objs = objectives_without_required_evidence(state) if len(objectives) > 1 else []
-    budget = state.get("run_budget") or {}
-    mono_start = budget.get("monotonic_started")
-    budget_ok = not (
-        (mono_start is not None and time.monotonic() - float(mono_start) >= settings.RUN_BUDGET_SECONDS)
-        or (mono_start is None and budget.get("started") is not None and time.time() - budget.get("started") >= settings.RUN_BUDGET_SECONDS)
-    )
-    has_local_dim_retry = bool(
-        budget_ok
-        and (state.get("vector_store") or state.get("passages"))
-        and missing_evidence_dimensions(state)
-        and not state.get("local_evidence_retry_done")
-    )
 
     if has_enough_global and not missing_objs:
-        return "retry_existing_evidence" if has_local_dim_retry else "write_report"
-    if not budget_ok:
         return "write_report"
-    if has_local_dim_retry:
+    budget = state.get("run_budget") or {}
+    mono_start = budget.get("monotonic_started")
+    if mono_start is not None and time.monotonic() - float(mono_start) >= settings.RUN_BUDGET_SECONDS:
+        return "write_report"
+    start = budget.get("started")
+    if mono_start is None and start is not None and time.time() - start >= settings.RUN_BUDGET_SECONDS:
+        return "write_report"
+    if (state.get("vector_store") or state.get("passages")) and missing_evidence_dimensions(state) and not state.get("local_evidence_retry_done"):
         return "retry_existing_evidence"
     retry_attempts = (state.get("debug_info") or {}).get("retry_attempts") or []
     external_attempts = [a for a in retry_attempts if a.get("strategy") == "rewrite_query"]

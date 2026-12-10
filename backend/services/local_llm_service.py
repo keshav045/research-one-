@@ -365,8 +365,8 @@ def strip_internal_pdf_citations(text: str) -> str:
         return ""
     cleaned = re.sub(r"\[\d+(?:[\s,\-–\u2013\u2014]+\d+)*\]", "", text)
     cleaned = re.sub(
-        r"(?<=[A-Za-z”\"’'\)\]])([.!?][”\"’'\)\]]*)\d{1,2}(?=\s|$)",
-        r"\1",
+        r"(?<=[a-z”\"'\)\]])([.!?])\d{1,2}(?=\s|$)|(?<=[A-Za-z”\"'\)\]])([.!?])\d{1,2}$",
+        lambda m: m.group(1) or m.group(2),
         cleaned,
     )
     cleaned = re.sub(r"\s+([.,;:!?])", r"\1", cleaned)
@@ -440,7 +440,7 @@ async def generate_plain_answer(
 
     # Honest Reporting Check: open directly with verified finding first, then state single-paper caveat if general review
     from .query_planner import classify_question_type
-    q_type = str(dbg.get("intent") or "").strip() or classify_question_type(question)
+    q_type = classify_question_type(question)
     distinct_papers = {c.paperId for c in verified_citations if c.status == CitationStatus.VERIFIED}
     n_papers = len(distinct_papers)
     if q_type != "factual_lookup" and n_papers <= 1:
