@@ -146,7 +146,7 @@ try:
     torch.set_num_threads(max(1, _threads))
 except Exception:
     pass
-from backend.models.database import PaperRecord, ResearchJob, SessionLocal, create_tables, delete_investigation
+from backend.models.database import PaperRecord, ResearchJob, SessionLocal, create_tables, delete_investigation, fail_running_job, recover_interrupted_jobs
 from backend.models.schemas import (
     Citation,
     CitationStatus,
@@ -155,7 +155,7 @@ from backend.models.schemas import (
     ResearchSource,
 )
 from backend.services.research_workflow import (
-    _make_pipeline,
+    create_research_job,
     job_to_investigation,
     run_research_pipeline,
 )
@@ -164,43 +164,21 @@ from backend.services.research_workflow import (
 settings.MAX_PDF_WORKERS = 4
 
 # ── 4. Concurrency Guard & Model Caching ──────────────────────────────────────
-# Guard against concurrent runs: never execute more than one pipeline in memory
-_PIPELINE_LOCK = threading.Lock()
-
-
 @st.cache_resource(show_spinner=False)
-def get_cached_embedding_model():
-    """Lazy-load the Sentence Transformers embedding model if using local backend."""
-    backend_mode = getattr(settings, "EMBEDDING_BACKEND", "auto").lower()
-    if backend_mode in ("auto", "openai") and settings.is_openai_configured:
-        return None
-    from backend.services.embeddings import get_model
-    return get_model()
+def pipeline_lock():
+    """Share one worker lock across Streamlit sessions and reruns."""
+    return threading.Lock()
 
 
-@st.cache_resource(show_spinner=False)
-def get_cached_reranker():
-    """Lazy-load the Cross-Encoder reranker."""
-    from backend.services.ranker import get_reranker
-    return get_reranker()
-
-
-@st.cache_resource(show_spinner=False)
-def get_cached_nli_components():
-    """Lazy-load the DeBERTa-v3 NLI model on CPU."""
-    from backend.services.nli_verifier import get_nli_components
-    return get_nli_components()
+_PIPELINE_LOCK = pipeline_lock()
 
 
 @st.cache_resource(show_spinner=False)
 def init_database() -> bool:
-    """Initialize SQLite tables and recover any stale in_progress jobs."""
+    """Initialize the database and recover jobs with expired heartbeats."""
     create_tables()
     with SessionLocal.begin() as db:
-        stale = db.query(ResearchJob).filter(ResearchJob.status == "in_progress").all()
-        for job in stale:
-            job.status = "failed"
-            job.failure_reason = "Application restarted while this job was executing. Please retry."
+        recover_interrupted_jobs(db)
     return True
 
 
@@ -588,10 +566,7 @@ def _run_pipeline_worker(job_id: str) -> None:
     except Exception as exc:
         logger.exception("[Streamlit Worker] Pipeline failed for job %s: %s", job_id, exc)
         db.rollback()
-        job = db.query(ResearchJob).filter(ResearchJob.id == job_id).first()
-        if job:
-            job.status = "failed"
-            job.failure_reason = f"Unhandled error: {exc}"
+        if fail_running_job(db, job_id, "The research worker stopped before publishing a result."):
             db.commit()
     finally:
         db.close()
@@ -882,48 +857,35 @@ with tab_research:
             st.error("Please select at least one academic source in the sidebar.")
             st.stop()
 
-        if _PIPELINE_LOCK.locked():
+        if not _PIPELINE_LOCK.acquire(blocking=False):
             st.warning("Another research investigation is currently executing in memory. Please wait for it to complete.")
             st.stop()
 
-        # Create new ResearchJob row in SQLite
-        new_job_id = f"st-{uuid.uuid4().hex[:10]}"
-        now = datetime.now(timezone.utc)
-        pipeline_defs = _make_pipeline()
-
-        db_init = SessionLocal()
+        new_job_id = None
         try:
-            job_obj = ResearchJob(
-                id=new_job_id,
-                question=question_input.strip(),
-                depth=depth_choice,
-                sources=json.dumps(sources_selected),
-                status="in_progress",
-                total_papers=settings.DEPTH_COUNTS.get(depth_choice, 6),
-                created_at=now,
-                updated_at=now,
-            )
-            job_obj.set_pipeline(pipeline_defs)
-            db_init.add(job_obj)
-            db_init.commit()
-        finally:
-            db_init.close()
+            with SessionLocal() as db_init:
+                job = create_research_job(db_init, question_input, depth_choice, sources_selected, prefix="st")
+                new_job_id = job.id
+                pipeline_defs = job.get_pipeline()
 
-        # Warm up cached models lazily before thread dispatch
-        with st.spinner("Preparing ML components (embeddings, reranker, NLI)..."):
-            active_emb_backend = getattr(settings, "EMBEDDING_BACKEND", "auto").lower()
-            if not (active_emb_backend in ("auto", "openai") and settings.is_openai_configured):
-                get_cached_embedding_model()
-            get_cached_reranker()
-            get_cached_nli_components()
+            def _guarded_worker():
+                try:
+                    _run_pipeline_worker(new_job_id)
+                finally:
+                    _PIPELINE_LOCK.release()
 
-        # Launch worker thread with concurrency lock
-        def _guarded_worker():
-            with _PIPELINE_LOCK:
-                _run_pipeline_worker(new_job_id)
+            worker_thread = threading.Thread(target=_guarded_worker, daemon=True)
+            worker_thread.start()
+        except Exception:
+            _PIPELINE_LOCK.release()
+            logger.exception("Could not start the Streamlit research worker")
+            if new_job_id is not None:
+                with SessionLocal.begin() as db:
+                    fail_running_job(db, new_job_id, "The research worker could not start.")
+            st.error("The research worker could not start. Please retry.")
+            st.stop()
 
-        worker_thread = threading.Thread(target=_guarded_worker, daemon=True)
-        worker_thread.start()
+        st.session_state["current_job_id"] = new_job_id
 
         # Poll status with st.status
         with st.status("Conducting Autonomous Research Investigation...", expanded=True) as status_box:
@@ -1028,6 +990,8 @@ with tab_research:
             db_view = SessionLocal()
             job_record = None
             try:
+                if recover_interrupted_jobs(db_view, active_job_id):
+                    db_view.commit()
                 job_record = db_view.query(ResearchJob).filter(ResearchJob.id == active_job_id).first()
                 if job_record:
                     investigation = job_to_investigation(job_record)
@@ -1465,10 +1429,11 @@ with tab_research:
 # ── 9. Investigation History Tab ─────────────────────────────────────────────
 with tab_history:
     st.header("Investigation History")
-    st.caption("Review previous research investigations stored in the local SQLite database.")
 
     db_h = SessionLocal()
     try:
+        if recover_interrupted_jobs(db_h):
+            db_h.commit()
         all_jobs = db_h.query(ResearchJob).order_by(ResearchJob.created_at.desc()).limit(30).all()
         if not all_jobs:
             st.info("No past research investigations found in the database.")

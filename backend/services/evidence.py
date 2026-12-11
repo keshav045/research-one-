@@ -32,7 +32,7 @@ from ..models.schemas import (
 from ..config import settings
 from .vector_store import VectorStore, PassageRecord
 from .ranker import get_reranker
-from .query_planner import META_WORDS, STOP_WORDS
+from .query_planner import META_WORDS, STOP_WORDS, ranked_metrics
 from .text_utils import split_into_sentences
 from .nli_verifier import (
     _evaluate_batch_pairs,
@@ -166,7 +166,7 @@ def _disambiguate_shared_headers(header_lines: list[list[str]]) -> list[str]:
     if not header_lines:
         return []
     _metric_hdr_re = re.compile(
-        r"\b(?:bleu|rouge|f1|em|exact\s+match|accuracy|acc|ppl|perplexity|loss|latency|runtime|flops|training\s+cost|params|score)\b",
+        r"\b(?:bleu|rouge|f1|em|exact\s+match|accuracy|acc|ppl|perplexity|loss|latency|runtime|flops|training\s+cost|params|score|precision|recall|mrr|ndcg)\b",
         re.I,
     )
     _lead_method_names = ("system", "method", "model", "approach", "variant", "sistem", "yöntem")
@@ -552,6 +552,17 @@ def _translation_directions(text: str) -> set[str]:
     }
 
 
+def retrieval_baseline(text: str) -> str:
+    name = text.casefold().strip()
+    if re.match(r"^(?:fixed(?:[- ]weight)?\s+hybrid|bm25\s*\+)", name):
+        return "fixed_hybrid"
+    if re.match(r"^bm25\b", name):
+        return "bm25"
+    if re.match(r"^(?:dense\s+(?:only|retrieval)|dpr\b)", name):
+        return "dense"
+    return ""
+
+
 def verify_method_and_task_attribution(
     claim_text: str,
     passage_text: str,
@@ -595,6 +606,27 @@ def verify_method_and_task_attribution(
         return {
             "method_attribution": {"passed": True, "reason": "Method evaluated separately."},
             "benchmark_condition": {"passed": False, "reason": "Claim reports results for a different benchmark."},
+        }
+
+    requested_ranked_metrics = ranked_metrics(question)
+    expected_baseline = retrieval_baseline(objective_label)
+    model, separator, _ = claim_text.partition(" achieves ")
+    if requested_ranked_metrics and expected_baseline and separator and retrieval_baseline(model) != expected_baseline:
+        return {
+            "method_attribution": {"passed": False, "reason": f"Ranked result belongs to a different method than {objective_label}."},
+            "benchmark_condition": {"passed": True, "reason": "Model evaluated separately."},
+        }
+    if (
+        requested_ranked_metrics and requested_ranked_metrics.isdisjoint(ranked_metrics(claim_text))
+        and re.search(
+            r"\b(?:f1|exact match|bleu|precision|recall|accuracy|mrr|ndcg|hit[- ]?rate)\b",
+            c_low,
+        )
+        and (re.search(r"\d", c_low) or re.search(r"\btable\b", c_low))
+    ):
+        return {
+            "method_attribution": {"passed": True, "reason": "Model evaluated separately."},
+            "benchmark_condition": {"passed": False, "reason": "Claim uses a different ranked retrieval metric."},
         }
 
     # 1. Domain mismatch check (e.g. DESeq2/RNA-seq/PRISMA on non-biomedical query)
@@ -983,6 +1015,8 @@ def evidence_dimensions(text: str) -> dict[str, Literal["supported", "partial"]]
     for name, pattern in categories:
         if re.search(pattern, text, re.IGNORECASE):
             dimensions[name] = "supported"
+    if ranked_metrics(text):
+        dimensions["evidence_of_performance"] = "supported"
     ablation = re.search(r"\b(?:ablation|alternative configuration|variant|isolating whether)\b", text, re.IGNORECASE)
     mechanism = r"\b(?:propos\w*|introduc\w*|mechanism|combin\w*|integrat\w*|augment\w*|interleav\w*|alternat\w*|intermediate reasoning steps)\b"
     if not ablation and re.search(mechanism, text, re.IGNORECASE):
@@ -1292,6 +1326,12 @@ def extract_and_verify_evidence_with_records(
                 tbl_rows_parsed = tbl_rows
                 if tbl_rows:
                     for t_row in tbl_rows:
+                        if ranked_metrics(question):
+                            baseline = retrieval_baseline(item["label"])
+                            if baseline and retrieval_baseline(t_row["method"]) != baseline:
+                                continue
+                            if "hybrid-sensitive" in parsed_tbl["caption"].casefold() and "subset" not in question.casefold():
+                                continue
                         # Skip rows clearly belonging to a DIFFERENT named objective method in multi-objective table lookups
                         row_m_low = (t_row.get("method") or "").lower()
                         obj_lbl_low = (item["label"] or "").lower()
@@ -1306,10 +1346,18 @@ def extract_and_verify_evidence_with_records(
                         cell_parts: list[str] = []
                         col_hdrs: list[str] = []
                         requested_pairs = _translation_directions(question)
+                        requested_ranked_metrics = ranked_metrics(question)
+                        requested_datasets = {_norm_dataset_name(name) for name in extract_benchmark_names(question)}
                         for c in t_row["cells"]:
                             cell_pairs = _translation_directions(c["dataset"] or "")
                             if requested_pairs and cell_pairs and requested_pairs.isdisjoint(cell_pairs):
                                 continue
+                            if requested_ranked_metrics and requested_ranked_metrics.isdisjoint(ranked_metrics(c["metric"])):
+                                continue
+                            if requested_ranked_metrics and requested_datasets and c["dataset"] and _norm_dataset_name(c["dataset"]) not in requested_datasets:
+                                continue
+                            if requested_ranked_metrics:
+                                t_row["ranked_cell"] = c
                             unit_part = c["unit"] if c["unit"] == "%" else (f" {c['unit']}" if c.get("unit") and c["unit"] != "score" else "")
                             ds_part = f" on {c['dataset']}" if c.get("dataset") else ""
                             cell_parts.append(f"{c['value']}{unit_part} {c['metric']}{ds_part}")
@@ -1531,7 +1579,7 @@ def extract_and_verify_evidence_with_records(
     # Keep passages at requested locators in the candidate budget.
     cap_candidates = max(48, len(obj_items) * 20)
     if len(candidate_claims) > cap_candidates:
-        def _cand_priority(candidate: Dict[str, Any]) -> tuple[bool, int, float, int]:
+        def _cand_priority(candidate: Dict[str, Any]) -> tuple[bool, bool, int, float, int]:
             sentence = (candidate.get("sentence") or "").lower()
             objective_tokens = {
                 t for t in re.findall(r"[a-z0-9]+", str(candidate.get("relevance_query") or "").lower())
@@ -1540,6 +1588,7 @@ def extract_and_verify_evidence_with_records(
             hits = sum(1 for token in q_filter_toks | objective_tokens if token in sentence)
             hits += bool(re.search(r"\d+(?:\.\d+)?", sentence))
             return (
+                not bool((candidate.get("table_meta") or {}).get("ranked_cell")),
                 not requested_locator(candidate), -hits,
                 -float(candidate.get("passage_score") or 0.0), int(candidate.get("sentence_rank") or 0),
             )
@@ -1598,13 +1647,20 @@ def extract_and_verify_evidence_with_records(
             else:
                 rel_scores.append(0.0)
 
-    # Batch NLI evaluation (falls back cleanly if model cannot load)
-    nli_results: Optional[List[Tuple[EntailmentVerdict, float, str]]] = None
-    if candidate_claims:
+    # Identical source sentences already prove the quotation. Apply NLI to the remaining pairs.
+    exact_sources: set[int] = set()
+    neural_pairs: dict[int, tuple[str, str]] = {}
+    for index, candidate in enumerate(candidate_claims):
+        hypothesis = candidate["sentence"]
+        premise = _source_sentence(candidate["passage_text"], hypothesis)
+        if hypothesis and " ".join(premise.split()) == " ".join(hypothesis.split()):
+            exact_sources.add(index)
+        else:
+            neural_pairs[index] = (premise, hypothesis)
+    nli_results: dict[int, tuple[EntailmentVerdict, float, str]] = {}
+    if neural_pairs:
         try:
-            nli_results = _evaluate_batch_pairs([
-                (_source_sentence(c["passage_text"], c["sentence"]), c["sentence"]) for c in candidate_claims
-            ])
+            nli_results = dict(zip(neural_pairs, _evaluate_batch_pairs(list(neural_pairs.values()))))
         except Exception as exc:
             logger.warning("[Evidence] NLI batch check unavailable (%s); retaining relevant exact quotes", exc)
 
@@ -1654,6 +1710,10 @@ def extract_and_verify_evidence_with_records(
             and (
                 bool(q_filter_toks & set(re.findall(r"[a-z0-9]+", claim_text.lower())))
                 or ("layers" in q_filter_toks and any(model in claim_text for model in layer_counts(p_text)))
+                or (
+                    re.search(r"\b(?:how long|elapsed time|training duration)\b", question, re.I)
+                    and re.search(r"\b\d+(?:\.\d+)?\s*(?:hours?|days?)\b", claim_text, re.I)
+                )
             )
         )
         is_relevant = (
@@ -1662,7 +1722,13 @@ def extract_and_verify_evidence_with_records(
         )
 
         nli_probs: dict[str, Optional[float]] = {"entailment_prob": None, "neutral_prob": None, "contradiction_prob": None}
-        if nli_results is not None:
+        if idx_c in exact_sources:
+            nli_conf = 1.0
+            eff_entail = 0.0
+            nli_reason = "Complete sentence matches the source text."
+            nli_ok = True
+            nli_label = "exact_source"
+        elif idx_c in nli_results:
             nli_verdict, nli_conf, nli_reason = nli_results[idx_c]
             nli_probs = _parse_class_probs_from_reasoning(nli_verdict, nli_conf, nli_reason)
             entail_p = nli_probs.get("entailment_prob")
@@ -1717,7 +1783,7 @@ def extract_and_verify_evidence_with_records(
                 reason = attr_checks["benchmark_condition"]["reason"]
             elif num_status == "failed":
                 reason = f"numerical check failed: {'; '.join(num_reasons)}"
-            elif nli_results is not None and not nli_ok:
+            elif idx_c in nli_results and not nli_ok:
                 reason = f"NLI check failed (selected={nli_label}, entail={eff_entail:.3f}, neutral={nli_probs.get('neutral_prob')})"
             elif not is_relevant and not is_source_match:
                 reason = "not relevant to sub-question and no verbatim source match"
@@ -1782,6 +1848,7 @@ def extract_and_verify_evidence_with_records(
             vc["paper"].id == (getattr(anchors.get(vc["objective_id"]), "id", None) or anchor_paper_id),
             vc_req_loc_match,
             vc_is_ft,
+            bool((vc.get("table_meta") or {}).get("ranked_cell")),
             bool(vc.get("table_meta")) if "table" in question.casefold() else False,
             vc["rel_score"],
             vc.get("retained", False),
@@ -1855,7 +1922,7 @@ def extract_and_verify_evidence_with_records(
         doc_hash = getattr(record.passage, "document_hash", None) or getattr(paper, "document_hash", None) or ""
         structured = extract_structured_evidence_fields(c_text)
         is_table_row = bool(cand.get("table_meta"))
-        support_type = "semantic" if (cand["nli_label"] == "entails" or is_table_row) else "quote"
+        support_type = "semantic" if (cand["nli_label"] in ("entails", "exact_source") or is_table_row) else "quote"
         effective_nli_label = "entails" if (is_table_row and cand["nli_label"] == "neutral") else cand["nli_label"]
 
         evidence_key = "\0".join((paper.canonical_id or paper.id, obj_id, normalize_text_for_match(c_text)))
@@ -1873,6 +1940,7 @@ def extract_and_verify_evidence_with_records(
         )
 
         tbl_meta = cand.get("table_meta") or {}
+        ranked_cell = tbl_meta.get("ranked_cell") or {}
         pop_match = re.search(r"\b(adult\s+outpatients?|adult\s+cohort|pediatric\s+ICU\s+cohort|pediatric\s+cohort|elderly\s+cohort)\b", c_text + " " + cand.get("p_text", ""), re.I)
         rec_pop = pop_match.group(1) if pop_match else None
         ev_rec = EvidenceRecord(
@@ -1886,15 +1954,15 @@ def extract_and_verify_evidence_with_records(
             offsets=quote_offsets,
             exact_quote=cand.get("original_quote") or c_text,
             document_hash=doc_hash,
-            metric_name=structured.get("metric_name"),
-            value=structured.get("value"),
-            unit=structured.get("unit"),
+            metric_name=ranked_cell.get("metric") or structured.get("metric_name"),
+            value=ranked_cell.get("value") or structured.get("value"),
+            unit=(ranked_cell.get("unit") or None) if ranked_cell else structured.get("unit"),
             dataset=structured.get("dataset") or tbl_meta.get("dataset"),
             model=tbl_meta.get("method"),
             direction=structured.get("direction"),
             nli_label=effective_nli_label,
-            entailment_score=round(float(cand["nli_conf"]), 3) if support_type == "semantic" else None,
-            nli_confidence=round(float(cand["nli_conf"]), 3) if effective_nli_label != "model_unavailable_verbatim" else None,
+            entailment_score=round(float(cand["nli_conf"]), 3) if support_type == "semantic" and effective_nli_label != "exact_source" else None,
+            nli_confidence=round(float(cand["nli_conf"]), 3) if effective_nli_label not in ("model_unavailable_verbatim", "exact_source") else None,
             numerical_check=cand["numerical_check"],
             verdict="verified",
             support_type=support_type,
@@ -1933,7 +2001,7 @@ def extract_and_verify_evidence_with_records(
             highlightSentence=c_text,
             reason=f"{source_type}: verified ({cand['nli_label']}, relevance={rel_sc:.2f}, num={cand['numerical_check']})",
             atomicClaims=[v],
-            entailmentScore=cand["nli_conf"] if support_type == "semantic" else None,
+            entailmentScore=cand["nli_conf"] if support_type == "semantic" and effective_nli_label != "exact_source" else None,
             extractionConfidence=rel_sc,
             source_type=source_type,
             evidence_id=ev_id,
@@ -2119,10 +2187,16 @@ def classify_verified_absence_vs_unverified(
                     break
 
     # Check papers that actually failed fetch or remained abstract-only (never flag full-text PDF passages)
+    ranked_source_ids = {
+        ev.paper_id for ev in evidence_records if ev.source_type == "full_text" and ev.verdict == "verified"
+        and ranked_metrics(question) & ranked_metrics(ev.metric_name or "")
+    }
     for p in papers:
         src_st = getattr(p, "evidence_source", "none")
         pdf_st = getattr(p, "pdf_status", "PENDING")
         if pdf_st == "SKIPPED":
+            continue
+        if ranked_source_ids and (p.canonical_id or p.id) not in ranked_source_ids:
             continue
         is_abs = getattr(p, "is_abstract_only", False)
         has_pdf_passages = any(getattr(ps, "source_kind", "pdf") == "pdf" for ps in (getattr(p, "passages", None) or []))

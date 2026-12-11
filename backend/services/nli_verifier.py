@@ -95,12 +95,12 @@ _DATASET_VERSION_MASK_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_UNIT_RE = re.compile(
-    r"(?<![/\w])(\d+(?:\.\d+)?)\s*(%|percent|pct|ms|msec|milliseconds?|s|sec|seconds|hours?|hrs?|hr|days?|x|times|kwh|gb|mb|kb|tb|billion|million|thousand|b|m|k)?(?![A-Za-z0-9_])",
+    r"(?<![/@\w])(\d+(?:\.\d+)?)\s*(%|percent|pct|ms|msec|milliseconds?|s|sec|seconds|hours?|hrs?|hr|days?|x|times|kwh|gb|mb|kb|tb|billion|million|thousand|b|m|k)?(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _INCREASE_WORDS = {"increase", "increases", "increased", "higher", "outperform", "outperforms", "outperformed", "improve", "improves", "improved", "gain", "gains", "faster", "beats", "beat", "exceeds", "exceeded"}
 _DECREASE_WORDS = {"decrease", "decreases", "decreased", "lower", "worse", "underperform", "underperforms", "degrade", "degrades", "slower", "drops", "dropped", "reduce", "reduces", "reduced"}
-_METRIC_RE = re.compile(r"\b(accuracy|exact\s+match|em|F1|BLEU|ROUGE|latency|runtime|energy|throughput|perplexity|loss|speedup|success\s+rate|pass@\d+|mrr|ndcg|recall|precision)\b", re.IGNORECASE)
+_METRIC_RE = re.compile(r"\b((?:pass|mrr|ndcg|recall|precision|hit[- ]?rate)\s*@\s*\d+|accuracy|exact\s+match|em|F1|BLEU|ROUGE|latency|runtime|energy|throughput|perplexity|loss|speedup|success\s+rate|mrr|ndcg|recall|precision)\b", re.IGNORECASE)
 _NUMERIC_REFERENCE_RE = re.compile(r"\b(?:fig(?:ure)?s?|tables?|tablo|sections?|pages?|pp\.|appendix(?:\s+table)?|equations?|listings?)\s*[a-z]?\d+(?:\.\d+)*[a-z]?\b", re.IGNORECASE)
 _DECIMAL_COMMA_RE = re.compile(r"(?<!\d)(\d{1,3}),(\d{1,2})(?![\d,])")
 
@@ -119,6 +119,7 @@ def _norm_dataset_name(name: str) -> str:
 
 def _measurement_text(text: str) -> str:
     normalized = normalize_decimal_commas(text or "")
+    normalized = re.sub(r"\b(precision|recall|mrr|ndcg|pass|hit[- ]?rate)\s*@\s*(\d+)\b", r"\1@\2", normalized, flags=re.I)
     masked = _DATASET_VERSION_MASK_RE.sub(lambda m: f"{m.group(1)}_{m.group(2).replace('.', '_')}", normalized)
     return _NUMERIC_REFERENCE_RE.sub("", re.sub(r"\[\d+(?:[\s,–-]+\d+)*\]", "", masked))
 

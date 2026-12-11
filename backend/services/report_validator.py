@@ -23,12 +23,14 @@ from .nli_verifier import (
     verify_claim_against_premise,
 )
 from .text_utils import BROKEN_ABBREVIATION, literal_report_quote, split_into_sentences, without_literal_quote
+from .query_planner import ranked_metrics
 
 RAW_ERROR_PATTERNS = [
     re.compile(r"\bHTTP\s+[45]\d{2}\b"),  # Only flag actual HTTP 4xx/5xx error codes, not protocol mentions
     re.compile(r"\b(?:status|code|error)\s*[:=]?\s*429\b", re.IGNORECASE),
     re.compile(r'all:"'),
     re.compile(r"\bTraceback\b", re.IGNORECASE),
+    re.compile(r"\b(?:does|did)\s+not\s+report\b[^.!?]*\b(?:full[- ]text\s+(?:was\s+)?unavailable|could not verify)\b", re.IGNORECASE),
 ]
 
 MALFORMED_SYNTAX_PATTERNS = [
@@ -432,7 +434,7 @@ def audit_final_report(
                 unresolved_attribution_count += 1
                 failures.append(("misattribution", ma.get("reason") or f"Critical method attribution mismatch for {target_method or section_name}"))
                 continue
-            if (field == "reported_result" or re.search(r"\d+(?:\.\d+)?\s*%", hypothesis)) and not bc.get("passed", True):
+            if (field == "reported_result" or ranked_metrics(report.original_question) or re.search(r"\d+(?:\.\d+)?\s*%", hypothesis)) and not bc.get("passed", True):
                 unresolved_attribution_count += 1
                 failures.append(("misattribution", bc.get("reason") or f"Benchmark/task condition mismatch for {target_method or section_name}"))
                 continue

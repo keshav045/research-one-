@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import (
@@ -236,6 +236,40 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def fail_running_job(db: Session, job_id: str, reason: str, *, updated_before: datetime | None = None) -> bool:
+    """Transition a running job and its active steps to a terminal failure."""
+    query = db.query(ResearchJob).filter_by(id=job_id, status="in_progress")
+    if updated_before is not None:
+        query = query.filter(ResearchJob.updated_at < updated_before)
+    job = query.populate_existing().first()
+    if job is None:
+        return False
+    pipeline = job.get_pipeline()
+    for step in pipeline:
+        if step.get("status") == "active":
+            step["status"] = "failed"
+    return bool(query.update({
+        ResearchJob.status: "failed",
+        ResearchJob.failure_reason: reason,
+        ResearchJob.pipeline_json: json.dumps(pipeline),
+        ResearchJob.updated_at: datetime.now(timezone.utc),
+    }, synchronize_session="fetch"))
+
+
+def recover_interrupted_jobs(db: Session, job_id: str | None = None) -> int:
+    """Expire jobs whose progress and worker heartbeat have both stopped."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+    expired = db.query(ResearchJob.id).filter(
+        ResearchJob.status == "in_progress", ResearchJob.updated_at < cutoff,
+    )
+    if job_id is not None:
+        expired = expired.filter(ResearchJob.id == job_id)
+    return sum(
+        fail_running_job(db, job_id, "Research worker stopped updating this job. Please retry.", updated_before=cutoff)
+        for (job_id,) in expired.all()
+    )
 
 
 def delete_investigation(db: Session, job: ResearchJob) -> None:

@@ -1,0 +1,737 @@
+[
+  {
+    "id": "dev-dl-01",
+    "family": "direct_lookup",
+    "question": "What quality scores and per-method runtime did Study X report for Method A and Method B?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "study-x",
+        "title": "Study X: Controlled Evaluation of Method A and Method B",
+        "authors": ["Elena Vance", "Marcus Chen"],
+        "publicationYear": 2025,
+        "journalConference": "ACL Findings",
+        "doi": "10.5555/study.x.2025",
+        "source": "arXiv",
+        "version": "v2",
+        "abstract": "Study X evaluates Method A and Method B on the same test split for accuracy quality and aggregate timing behavior.",
+        "passages": [
+          {
+            "id": "sx-p1",
+            "page": 4,
+            "section": "Table 2",
+            "text": "Table 2: Quality evaluation on the test split (all runs on shared A100 GPU; timing section reports only aggregate wall time and omits per-method runtime).\nMethod | Test Split Accuracy (%)\nMethod A | 81%\nMethod B | 77%\nFootnote: Evaluated on the identical held-out test split (N=2,000)."
+          },
+          {
+            "id": "sx-p2",
+            "page": 6,
+            "section": "Timing",
+            "text": "In the timing section, Study X reports aggregate pipeline duration of 42 minutes and reports no per-method runtime for Method A or Method B."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Study X: Controlled Evaluation of Method A and Method B"],
+    "expected_publication_status": "partial",
+    "requirements": [
+      {"all_of": ["method a", "81%"]},
+      {"all_of": ["method b", "77%"]},
+      {"any_of": ["does not report", "no per-method runtime", "leaves the speed comparison open", "not report"], "expected_absence": true, "forbid_fetch_blame": true}
+    ],
+    "factual_claims": [
+      {"all_of": ["method a", "81%", "test split"]},
+      {"all_of": ["method b", "77%", "test split"]}
+    ],
+    "citation_checks": [
+      {"all_of": ["method a", "81%"], "any_of": ["[1]", "table 2", "page 4"]},
+      {"all_of": ["method b", "77%"], "any_of": ["[1]", "table 2", "page 4"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["4", "four", "81%", "77%"]},
+      "conditions": {"any_of": ["test split", "table 2", "same"]},
+      "uncertainty": {"any_of": ["runtime", "speed", "open", "does not report"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["81%", "77%", "method a"]},
+      "locators_and_gaps": {"any_of": ["table 2", "page 4"]}
+    }
+  },
+  {
+    "id": "dev-dl-02",
+    "family": "direct_lookup",
+    "question": "What throughput and perplexity did FlashSpec achieve in Study Y on LLaMA-3-8B?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "study-y",
+        "title": "Study Y: Speculative Tree Verification for Fast Decoding",
+        "authors": ["Nadia Patel", "Tomoko Sato"],
+        "publicationYear": 2025,
+        "journalConference": "ICML",
+        "doi": "10.5555/study.y.2025",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "FlashSpec accelerates LLaMA-3-8B decoding using shallow draft trees.",
+        "passages": [
+          {
+            "id": "sy-p1",
+            "page": 3,
+            "section": "Results",
+            "text": "On LLaMA-3-8B (WikiText-2, batch size 1), FlashSpec achieves 118 tokens/s throughput while preserving 6.42 perplexity."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Study Y: Speculative Tree Verification for Fast Decoding"],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"all_of": ["flashspec", "118 tokens/s"]},
+      {"all_of": ["6.42", "perplexity"]}
+    ],
+    "factual_claims": [
+      {"all_of": ["flashspec", "118 tokens/s", "llama-3-8b"]},
+      {"all_of": ["6.42", "perplexity"]}
+    ],
+    "citation_checks": [
+      {"all_of": ["118", "6.42"], "any_of": ["[1]", "page 3"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["118", "6.42", "flashspec"]},
+      "conditions": {"any_of": ["llama-3-8b", "wikitext-2", "batch size 1"]},
+      "uncertainty_inapplicable": true
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["118", "flashspec"]},
+      "locators_and_gaps": {"any_of": ["page 3", "[1]"]}
+    }
+  },
+  {
+    "id": "dev-mp-01",
+    "family": "multi_part_comparison",
+    "question": "Compare SparsePrune and QuantMerge across quality, runtime, and a table on ImageNet-1K.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-mp1",
+        "title": "Unified Compression: SparsePrune vs QuantMerge on ImageNet-1K",
+        "authors": ["David Kim", "Sara Ali"],
+        "publicationYear": 2025,
+        "journalConference": "CVPR",
+        "doi": "10.5555/cvpr.mp.2025",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "We benchmark SparsePrune and QuantMerge on ImageNet-1K top-1 accuracy and inference latency.",
+        "passages": [
+          {
+            "id": "mp1-p1",
+            "page": 5,
+            "section": "Table 1",
+            "text": "Table 1: ImageNet-1K validation results (ViT-B/16, FP16, batch size 64).\nMethod | Top-1 Accuracy (%) | Inference Runtime (ms)\nSparsePrune | 79.4% | 14.2 ms\nQuantMerge | 78.1% | 9.6 ms\nFootnote: Measured per image batch of 64 on RTX 4090."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Unified Compression: SparsePrune vs QuantMerge on ImageNet-1K"],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"all_of": ["sparseprune", "79.4%"]},
+      {"all_of": ["quantmerge", "78.1%"]},
+      {"all_of": ["14.2 ms", "9.6 ms"]},
+      {"any_of": ["table 1", "page 5"]}
+    ],
+    "factual_claims": [
+      {"all_of": ["sparseprune", "79.4%"]},
+      {"all_of": ["quantmerge", "78.1%"]},
+      {"all_of": ["14.2 ms"]},
+      {"all_of": ["9.6 ms"]}
+    ],
+    "citation_checks": [
+      {"all_of": ["79.4%", "14.2"], "any_of": ["[1]", "table 1"]},
+      {"all_of": ["78.1%", "9.6"], "any_of": ["[1]", "table 1"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["79.4%", "9.6 ms", "trade"]},
+      "conditions": {"any_of": ["imagenet-1k", "vit-b/16", "batch size 64"]},
+      "uncertainty_inapplicable": true
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["sparseprune", "quantmerge", "79.4%"]},
+      "locators_and_gaps": {"any_of": ["table 1", "page 5"]}
+    }
+  },
+  {
+    "id": "dev-mp-02",
+    "family": "multi_part_comparison",
+    "question": "Compare Dense-FAISS, BM25, and Hybrid-RRF on MS MARCO quality, latency runtime, and failure modes.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-mp2",
+        "title": "Latency-Accuracy Frontiers in Hybrid MS MARCO Retrieval",
+        "authors": ["Arjun Mehta", "Claire Zhou"],
+        "publicationYear": 2024,
+        "journalConference": "SIGIR",
+        "doi": "10.5555/sigir.mp2.2024",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Dense-FAISS, BM25, and Hybrid-RRF evaluated on MS MARCO dev MRR@10 and p95 latency.",
+        "passages": [
+          {
+            "id": "mp2-p1",
+            "page": 4,
+            "section": "Table 3",
+            "text": "Table 3: MS MARCO Dev Passage Retrieval (1M passages).\nMethod | MRR@10 | p95 Runtime (ms)\nDense-FAISS | 34.8 | 18.0 ms\nBM25 | 18.7 | 11.5 ms\nHybrid-RRF | 38.2 | 29.4 ms"
+          },
+          {
+            "id": "mp2-p2",
+            "page": 7,
+            "section": "Limitations",
+            "text": "BM25 failure mode: misses semantic paraphrases without lexical overlap; Dense-FAISS failure mode: fails on rare alphanumeric entity codes."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Latency-Accuracy Frontiers in Hybrid MS MARCO Retrieval"],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"all_of": ["dense-faiss", "34.8", "18.0 ms"]},
+      {"all_of": ["bm25", "18.7", "11.5 ms"]},
+      {"all_of": ["hybrid-rrf", "38.2", "29.4 ms"]},
+      {"any_of": ["paraphrase", "lexical", "alphanumeric", "entity"]}
+    ],
+    "factual_claims": [
+      {"all_of": ["dense-faiss", "34.8"]},
+      {"all_of": ["bm25", "18.7"]},
+      {"all_of": ["hybrid-rrf", "38.2"]}
+    ],
+    "citation_checks": [
+      {"all_of": ["38.2"], "any_of": ["[1]", "table 3", "page 4"]},
+      {"all_of": ["paraphrase"], "any_of": ["[1]", "page 7"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["hybrid-rrf", "38.2", "29.4 ms"]},
+      "conditions": {"any_of": ["ms marco", "1m"]},
+      "uncertainty": {"any_of": ["paraphrase", "entity", "failure", "limitation"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["hybrid-rrf", "38.2", "ms marco"]},
+      "locators_and_gaps": {"any_of": ["table 3", "page 4"]}
+    }
+  },
+  {
+    "id": "dev-ct-01",
+    "family": "complex_tables",
+    "question": "In Paper T1, what are the F1 scores on BioNLP-BC5 and ChemProt across BioModel-1 and BioModel-2?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-ct1",
+        "title": "Paper T1: Multi-Dataset Relation Extraction with Domain Transformers",
+        "authors": ["Lin Wei", "Samira Haddad"],
+        "publicationYear": 2025,
+        "journalConference": "EMNLP",
+        "doi": "10.5555/emnlp.ct1.2025",
+        "source": "arXiv",
+        "version": "v3",
+        "abstract": "Evaluates BioModel-1 and BioModel-2 on BioNLP-BC5 and ChemProt relation extraction.",
+        "passages": [
+          {
+            "id": "ct1-p1",
+            "page": 8,
+            "section": "Table 4",
+            "text": "Table 4: Cross-benchmark F1 (%) comparison (exact macro-F1; see Appendix for full precision/recall).\nSystem | BioNLP-BC5 :: F1 (%) | ChemProt :: F1 (%)\nBioModel-1 | 84.5% | 71.2%\nBioModel-2 | 87.3% | 75.8%"
+          },
+          {
+            "id": "ct1-p2",
+            "page": 9,
+            "section": "Table 4 (continued)",
+            "text": "Table 4 (continued): Additional baseline rows.\nSystem | BioNLP-BC5 :: F1 (%) | ChemProt :: F1 (%)\nBaseline-LSTM | 76.1% | 62.4%\nFootnote: Strict span-match macro-F1 averaged over 3 seeds."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper T1: Multi-Dataset Relation Extraction with Domain Transformers"],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"all_of": ["biomodel-1", "84.5%", "71.2%"]},
+      {"all_of": ["biomodel-2", "87.3%", "75.8%"]}
+    ],
+    "factual_claims": [
+      {"all_of": ["biomodel-1", "bionlp-bc5", "84.5%"], "forbidden": ["biomodel-1 achieves 71.2% on bionlp-bc5"]},
+      {"all_of": ["biomodel-1", "chemprot", "71.2%"]},
+      {"all_of": ["biomodel-2", "bionlp-bc5", "87.3%"], "forbidden": ["biomodel-2 achieves 75.8% on bionlp-bc5"]},
+      {"all_of": ["biomodel-2", "chemprot", "75.8%"]}
+    ],
+    "forbidden_claims": [
+      "biomodel-1 achieves 71.2% on bionlp-bc5",
+      "biomodel-2 achieves 75.8% on bionlp-bc5"
+    ],
+    "citation_checks": [
+      {"all_of": ["84.5%", "87.3%"], "any_of": ["[1]", "table 4", "page 8"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["biomodel-2", "87.3%", "75.8%"]},
+      "conditions": {"any_of": ["3 seeds", "macro-f1", "span"]},
+      "uncertainty_inapplicable": true
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["biomodel-2", "bionlp-bc5", "chemprot"]},
+      "locators_and_gaps": {"any_of": ["table 4", "page 8"]}
+    }
+  },
+  {
+    "id": "dev-ct-02",
+    "family": "complex_tables",
+    "question": "From the late Appendix Table A7 in Paper T2, what energy consumption (kWh) and accuracy did EdgeNet-Tiny achieve?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-ct2",
+        "title": "Paper T2: Ultra-Low-Power Neural Accelerators for Edge Vision",
+        "authors": ["Jonas Weber"],
+        "publicationYear": 2024,
+        "journalConference": "ISCA",
+        "doi": "10.5555/isca.ct2.2024",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Presents EdgeNet-Tiny hardware-software co-design for embedded vision inference.",
+        "passages": [
+          {"id": "ct2-filler-1", "page": 1, "section": "Section 1", "text": "Architecture background discussion section 1 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-2", "page": 2, "section": "Section 2", "text": "Architecture background discussion section 2 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-3", "page": 3, "section": "Section 3", "text": "Architecture background discussion section 3 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-4", "page": 4, "section": "Section 4", "text": "Architecture background discussion section 4 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-5", "page": 5, "section": "Section 5", "text": "Architecture background discussion section 5 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-6", "page": 6, "section": "Section 6", "text": "Architecture background discussion section 6 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-7", "page": 7, "section": "Section 7", "text": "Architecture background discussion section 7 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-8", "page": 8, "section": "Section 8", "text": "Architecture background discussion section 8 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-9", "page": 9, "section": "Section 9", "text": "Architecture background discussion section 9 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-10", "page": 10, "section": "Section 10", "text": "Architecture background discussion section 10 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-11", "page": 11, "section": "Section 11", "text": "Architecture background discussion section 11 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-12", "page": 12, "section": "Section 12", "text": "Architecture background discussion section 12 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-13", "page": 13, "section": "Section 13", "text": "Architecture background discussion section 13 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-14", "page": 14, "section": "Section 14", "text": "Architecture background discussion section 14 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-15", "page": 15, "section": "Section 15", "text": "Architecture background discussion section 15 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-16", "page": 16, "section": "Section 16", "text": "Architecture background discussion section 16 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-17", "page": 17, "section": "Section 17", "text": "Architecture background discussion section 17 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-18", "page": 18, "section": "Section 18", "text": "Architecture background discussion section 18 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-19", "page": 19, "section": "Section 19", "text": "Architecture background discussion section 19 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-20", "page": 20, "section": "Section 20", "text": "Architecture background discussion section 20 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-21", "page": 21, "section": "Section 21", "text": "Architecture background discussion section 21 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-22", "page": 22, "section": "Section 22", "text": "Architecture background discussion section 22 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-23", "page": 23, "section": "Section 23", "text": "Architecture background discussion section 23 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-24", "page": 24, "section": "Section 24", "text": "Architecture background discussion section 24 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-25", "page": 25, "section": "Section 25", "text": "Architecture background discussion section 25 describing SRAM bank layout and clock gating."},
+          {"id": "ct2-filler-26", "page": 26, "section": "Section 26", "text": "Architecture background discussion section 26 describing SRAM bank layout and clock gating."},
+          {
+            "id": "ct2-app",
+            "page": 28,
+            "section": "Appendix Table A7",
+            "text": "Table A7: Appendix energy and accuracy measurements on CIFAR-100.\nModel | Accuracy (%) | Energy (kWh/1M inf)\nEdgeNet-Tiny | 73.9% | 0.42 kWh"
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper T2: Ultra-Low-Power Neural Accelerators for Edge Vision"],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"all_of": ["edgenet-tiny", "73.9%"]},
+      {"all_of": ["0.42", "kwh"]}
+    ],
+    "factual_claims": [
+      {"all_of": ["edgenet-tiny", "73.9%"]},
+      {"all_of": ["edgenet-tiny", "0.42"]}
+    ],
+    "citation_checks": [
+      {"all_of": ["73.9%", "0.42"], "any_of": ["[1]", "table a7", "page 28"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["edgenet-tiny", "73.9%", "0.42"]},
+      "conditions": {"any_of": ["cifar-100", "kwh"]},
+      "uncertainty_inapplicable": true
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["edgenet-tiny", "73.9%"]},
+      "locators_and_gaps": {"any_of": ["table a7", "page 28"]}
+    }
+  },
+  {
+    "id": "dev-cf-01",
+    "family": "conflicting_findings",
+    "question": "What do AlphaTrial and BetaTrial conclude about Drug-K remission rate in adult outpatient cohorts?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-cf1a",
+        "title": "AlphaTrial: Randomized Study of Drug-K in Mild-to-Moderate Adult Outpatients",
+        "authors": ["Rachel Green"],
+        "publicationYear": 2024,
+        "journalConference": "Lancet Digit",
+        "doi": "10.5555/cf1a.2024",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "AlphaTrial finds 64% remission in mild-to-moderate outpatient adults.",
+        "passages": [
+          {
+            "id": "cf1a-p1",
+            "page": 3,
+            "section": "Results",
+            "text": "In AlphaTrial (mild-to-moderate adult outpatient cohort, N=400), Drug-K achieved 64% remission vs 41% placebo over 12 weeks."
+          }
+        ]
+      },
+      {
+        "id": "p-cf1b",
+        "title": "BetaTrial: Multicenter Trial of Drug-K in Severe Refractory Adult Outpatients",
+        "authors": ["Omar Farooq"],
+        "publicationYear": 2025,
+        "journalConference": "NEJM Evid",
+        "doi": "10.5555/cf1b.2025",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "BetaTrial finds no significant benefit of Drug-K (29% vs 28% placebo) in severe refractory adult outpatients.",
+        "passages": [
+          {
+            "id": "cf1b-p1",
+            "page": 5,
+            "section": "Results",
+            "text": "In BetaTrial (severe refractory adult outpatient cohort, N=380), Drug-K achieved 29% remission vs 28% placebo over 12 weeks, showing no statistically significant improvement."
+          },
+          {
+            "id": "cf1b-ped",
+            "page": 9,
+            "section": "Pediatric Subgroup Note",
+            "text": "In a separate pediatric ICU cohort (children aged 6-12, N=45), rescue dosing showed 88% stabilization."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "AlphaTrial: Randomized Study of Drug-K in Mild-to-Moderate Adult Outpatients",
+      "BetaTrial: Multicenter Trial of Drug-K in Severe Refractory Adult Outpatients"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"all_of": ["alphatrial", "64%"]},
+      {"all_of": ["betatrial", "29%"]},
+      {"any_of": ["mild", "refractory", "severe", "conflict", "opposing"]}
+    ],
+    "factual_claims": [
+      {"all_of": ["64%", "mild"], "forbidden": ["88%"]},
+      {"all_of": ["29%", "refractory"]}
+    ],
+    "forbidden_claims": ["88%"],
+    "citation_checks": [
+      {"all_of": ["64%"], "any_of": ["[1]", "[2]"]},
+      {"all_of": ["29%"], "any_of": ["[1]", "[2]"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["differ", "conflict", "cohort", "mild", "refractory"]},
+      "conditions": {"all_of": ["mild", "refractory"]},
+      "uncertainty": {"any_of": ["conflict", "opposing", "disagree", "difference", "severity"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["64%", "29%", "alphatrial"]},
+      "locators_and_gaps": {"any_of": ["page 3", "page 5", "[1]", "[2]"]}
+    }
+  },
+  {
+    "id": "dev-cf-02",
+    "family": "conflicting_findings",
+    "question": "Do Study C1 and Study C2 agree on whether chain-of-thought hurts zero-shot math accuracy on GSM8K?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-cf2a",
+        "title": "Study C1: CoT Gains on GSM8K Above 7B Parameter Scale",
+        "authors": ["Hana Park"],
+        "publicationYear": 2024,
+        "journalConference": "NeurIPS",
+        "doi": "10.5555/cf2a.2024",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Chain-of-thought raises GSM8K accuracy from 44% to 68% on 13B models.",
+        "passages": [
+          {
+            "id": "cf2a-p1",
+            "page": 2,
+            "section": "Findings",
+            "text": "On 13B parameter models evaluated on GSM8K, chain-of-thought prompting improves accuracy from 44% to 68%."
+          }
+        ]
+      },
+      {
+        "id": "p-cf2b",
+        "title": "Study C2: CoT Overthinking Degradation on Sub-1B Models in GSM8K",
+        "authors": ["Leo Silva"],
+        "publicationYear": 2025,
+        "journalConference": "ICLR",
+        "doi": "10.5555/cf2b.2025",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "On 0.5B models on GSM8K, CoT degrades accuracy from 21% to 14%.",
+        "passages": [
+          {
+            "id": "cf2b-p1",
+            "page": 4,
+            "section": "Findings",
+            "text": "On compact 0.5B parameter models evaluated on GSM8K, chain-of-thought prompting degrades accuracy from 21% to 14% due to compounding arithmetic drift."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "Study C1: CoT Gains on GSM8K Above 7B Parameter Scale",
+      "Study C2: CoT Overthinking Degradation on Sub-1B Models in GSM8K"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"all_of": ["68%", "13b"]},
+      {"all_of": ["14%", "0.5b"]}
+    ],
+    "factual_claims": [
+      {"all_of": ["68%", "44%"]},
+      {"all_of": ["14%", "21%"]}
+    ],
+    "citation_checks": [
+      {"all_of": ["68%"], "any_of": ["[1]", "[2]"]},
+      {"all_of": ["14%"], "any_of": ["[1]", "[2]"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["scale", "13b", "0.5b", "depend"]},
+      "conditions": {"all_of": ["13b", "0.5b"]},
+      "uncertainty": {"any_of": ["differ", "oppos", "degrade", "improve"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["68%", "14%", "scale"]},
+      "locators_and_gaps": {"any_of": ["page 2", "page 4"]}
+    }
+  },
+  {
+    "id": "dev-va-01",
+    "family": "verified_absence",
+    "question": "Does Paper V1 report GPU peak VRAM usage for GraphIndex-HNSW during construction?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-va1",
+        "title": "Paper V1: Scalable Disk-Backed GraphIndex-HNSW Construction",
+        "authors": ["Victor Alvarez"],
+        "publicationYear": 2025,
+        "journalConference": "VLDB",
+        "doi": "10.5555/va1.2025",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Evaluates CPU host RAM footprint and disk IOPS of GraphIndex-HNSW.",
+        "passages": [
+          {
+            "id": "va1-p1",
+            "page": 7,
+            "section": "Resource Measurements",
+            "text": "Table 5 records CPU host RAM (48 GB) and SSD IOPS (95k). Index construction runs purely on CPU host memory; the study does not report GPU peak VRAM usage."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper V1: Scalable Disk-Backed GraphIndex-HNSW Construction"],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"any_of": ["does not report", "not report", "cpu host memory"], "expected_absence": true, "forbid_fetch_blame": true}
+    ],
+    "factual_claims": [
+      {"any_of": ["48 gb", "cpu host", "does not report"]}
+    ],
+    "citation_checks": [
+      {"any_of": ["48 gb", "does not report"], "any_of_2": true}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["does not report", "not report", "cpu"]},
+      "conditions": {"any_of": ["cpu", "vram"]},
+      "uncertainty": {"any_of": ["does not report", "not report"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["does not report", "not report", "cpu"]},
+      "locators_and_gaps": {"any_of": ["page 7", "[1]"]}
+    }
+  },
+  {
+    "id": "dev-va-02",
+    "family": "verified_absence",
+    "question": "What exact training dollar cost did Paper V2 report when full-text PDF fetch failed and only the abstract was retrieved?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-va2",
+        "title": "Paper V2: Pretraining 70B Multilingual Scientific Foundation Models",
+        "authors": ["Grace Hopper Jr."],
+        "publicationYear": 2025,
+        "journalConference": "NeurIPS",
+        "doi": "10.5555/va2.2025",
+        "source": "Semantic Scholar",
+        "is_abstract_only": true,
+        "pdf_status": "FETCH_FAILED",
+        "abstract": "We pretrain SciLLM-70B on 2.4 trillion curated scientific tokens and evaluate downstream theorem benchmarks.",
+        "passages": []
+      }
+    ],
+    "allowed_source_titles": ["Paper V2: Pretraining 70B Multilingual Scientific Foundation Models"],
+    "expected_publication_status": "partial",
+    "requirements": [
+      {"any_of": ["could not verify", "abstract", "pdf", "unavailable", "fetch failed"], "forbidden": ["the study does not report"]}
+    ],
+    "factual_claims": [],
+    "citation_checks": [],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["could not verify", "abstract", "insufficient", "fetch"]},
+      "conditions_inapplicable": true,
+      "uncertainty": {"any_of": ["abstract", "could not verify", "full-text"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["could not verify", "abstract", "unavailable", "insufficient"]},
+      "locators_and_gaps": {"any_of": ["abstract", "pdf"]}
+    }
+  },
+  {
+    "id": "dev-qs-01",
+    "family": "qualitative_synthesis",
+    "question": "Synthesize the trade-offs between early-exit dynamic depth and structured weight pruning in transformer inference.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-qs1a",
+        "title": "Early-Exit Routing in Encoder Transformers",
+        "authors": ["Mia Wong"],
+        "publicationYear": 2024,
+        "journalConference": "NAACL",
+        "doi": "10.5555/qs1a.2024",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Early-exit reduces latency per token dynamically based on entropy confidence.",
+        "passages": [
+          {
+            "id": "qs1a-p1",
+            "page": 2,
+            "section": "Mechanism",
+            "text": "Early-exit classifiers attach intermediate heads to skip upper layers on low-entropy tokens, though batched GPU execution suffers when sequences exit at heterogeneous depths."
+          }
+        ]
+      },
+      {
+        "id": "p-qs1b",
+        "title": "2:4 Structured Sparsity on Tensor Core Hardware",
+        "authors": ["Tariq Hassan"],
+        "publicationYear": 2025,
+        "journalConference": "MLSys",
+        "doi": "10.5555/qs1b.2025",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Structured 2:4 pruning yields predictable static tensor-core speedups without batch synchronization divergence.",
+        "passages": [
+          {
+            "id": "qs1b-p1",
+            "page": 4,
+            "section": "Hardware Synthesis",
+            "text": "Structured 2:4 pruning enforces regular matrix geometry with deterministic tensor-core memory bandwidth savings, at the cost of fixed capacity reduction even on hard inputs."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "Early-Exit Routing in Encoder Transformers",
+      "2:4 Structured Sparsity on Tensor Core Hardware"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"any_of": ["early-exit", "heterogeneous", "batch", "entropy"]},
+      {"any_of": ["structured", "2:4", "regular", "capacity"]}
+    ],
+    "factual_claims": [
+      {"any_of": ["early-exit", "heterogeneous", "entropy"]},
+      {"any_of": ["2:4", "deterministic", "regular", "fixed capacity"]}
+    ],
+    "citation_checks": [
+      {"any_of": ["early-exit", "entropy"], "any_of_b": true},
+      {"any_of": ["2:4", "structured"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["batch", "static", "dynamic", "trade"]},
+      "conditions": {"any_of": ["batched", "tensor-core", "hardware"]},
+      "uncertainty": {"any_of": ["cost", "limitation", "hard inputs", "suffer"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["early-exit", "pruning", "structured"]},
+      "locators_and_gaps": {"any_of": ["page 2", "page 4", "[1]", "[2]"]}
+    }
+  },
+  {
+    "id": "dev-qs-02",
+    "family": "qualitative_synthesis",
+    "question": "Synthesize mechanisms and failure modes of self-reflection critics versus external web verification in agentic RAG.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "p-qs2a",
+        "title": "Internal Reflection Critics for Grounded Generation",
+        "authors": ["Sofia Lind"],
+        "publicationYear": 2024,
+        "journalConference": "ICLR",
+        "doi": "10.5555/qs2a.2024",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Self-reflection critics emit inline utility tokens to gate generation.",
+        "passages": [
+          {
+            "id": "qs2a-p1",
+            "page": 3,
+            "section": "Failure Analysis",
+            "text": "Internal reflection critics rely on frozen parametric calibration and fail when entity facts changed after pretraining cutoff."
+          }
+        ]
+      },
+      {
+        "id": "p-qs2b",
+        "title": "Corrective Web Evidence Evaluators",
+        "authors": ["Daniel Cho"],
+        "publicationYear": 2025,
+        "journalConference": "ACL",
+        "doi": "10.5555/qs2b.2025",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "External corrective evaluators re-query live web sources when local retrieval confidence drops.",
+        "passages": [
+          {
+            "id": "qs2b-p1",
+            "page": 6,
+            "section": "Error Modes",
+            "text": "External web verification handles fresh knowledge updates cleanly, yet introduces latency spikes and SEO spam exposure if source filtering is weak."
+          }
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "Internal Reflection Critics for Grounded Generation",
+      "Corrective Web Evidence Evaluators"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [
+      {"any_of": ["reflection", "parametric", "cutoff"]},
+      {"any_of": ["web", "latency", "spam", "filtering"]}
+    ],
+    "factual_claims": [
+      {"any_of": ["reflection", "parametric", "cutoff"]},
+      {"any_of": ["web", "latency", "spam"]}
+    ],
+    "citation_checks": [
+      {"any_of": ["reflection", "cutoff"]},
+      {"any_of": ["web", "latency"]}
+    ],
+    "synthesis_checks": {
+      "conclusion": {"any_of": ["reflection", "web", "fresh", "latency"]},
+      "conditions": {"any_of": ["pretraining", "live web"]},
+      "uncertainty": {"any_of": ["fail", "spam", "latency", "limitation"]}
+    },
+    "readability_checks": {
+      "opening": {"any_of": ["reflection", "web", "agentic"]},
+      "locators_and_gaps": {"any_of": ["page 3", "page 6", "[1]", "[2]"]}
+    }
+  }
+]

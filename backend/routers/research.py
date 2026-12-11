@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import uuid
-from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
@@ -12,13 +9,13 @@ from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..models.database import ResearchJob, PaperRecord, delete_investigation, get_db
+from ..models.database import ResearchJob, PaperRecord, delete_investigation, get_db, recover_interrupted_jobs
 from ..models.schemas import (
     Paper,
     ResearchInvestigation,
     StartResearchRequest,
 )
-from ..services.research_workflow import job_to_investigation, run_research_pipeline
+from ..services.research_workflow import create_research_job, job_to_investigation, run_research_pipeline
 from ..security import verify_api_key, rate_limit_general, rate_limit_research
 
 router = APIRouter(
@@ -111,30 +108,8 @@ async def start_research(
             detail=validation_err,
         )
 
-    job_id = f"research-{uuid.uuid4().hex[:12]}"
-    now = datetime.now(timezone.utc)
-
-    from ..services.research_workflow import _make_pipeline
-    pipeline = _make_pipeline()
-
-    job = ResearchJob(
-        id=job_id,
-        question=req.question,
-        depth=req.depth.value,
-        sources=json.dumps([s.value for s in req.sources]),
-        status="in_progress",
-        total_papers=settings.DEPTH_COUNTS.get(req.depth.value, 12),
-        created_at=now,
-        updated_at=now,
-    )
-    job.set_pipeline(pipeline)
-    db.add(job)
-    db.commit()
-    db.refresh(job)
-
-    # Schedule the pipeline asynchronously — do NOT await here
-    background_tasks.add_task(_run_pipeline_with_new_session, job_id)
-
+    job = create_research_job(db, req.question, req.depth.value, [source.value for source in req.sources])
+    background_tasks.add_task(_run_pipeline_with_new_session, job.id)
     return job_to_investigation(job)
 
 
@@ -156,6 +131,8 @@ async def get_research(
     job_id: str,
     db: Session = Depends(get_db),
 ) -> ResearchInvestigation:
+    if recover_interrupted_jobs(db, job_id):
+        db.commit()
     job = db.query(ResearchJob).filter(ResearchJob.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail=f"Research job '{job_id}' not found")
@@ -170,6 +147,8 @@ async def list_research(
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> list[ResearchInvestigation]:
+    if recover_interrupted_jobs(db):
+        db.commit()
     jobs = (
         db.query(ResearchJob)
         .order_by(ResearchJob.created_at.desc())

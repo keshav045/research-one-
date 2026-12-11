@@ -16,17 +16,19 @@ Every stage records StageStat(name, started_at, duration_ms, in_count, out_count
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Optional, Any
 
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..models.database import ResearchJob, PaperRecord
+from ..models.database import ResearchJob, PaperRecord, fail_running_job
 from ..models.schemas import (
     AcquisitionRecord,
     AuditResult,
@@ -94,6 +96,24 @@ def _advance_step(pipeline: list[dict], done_id: str, next_id: Optional[str]) ->
     _set_step(pipeline, done_id, "completed")
     if next_id:
         _set_step(pipeline, next_id, "active")
+
+
+def create_research_job(
+    db: Session, question: str, depth: str, sources: list[str], *, prefix: str = "research",
+) -> ResearchJob:
+    job = ResearchJob(
+        id=f"{prefix}-{uuid.uuid4().hex[:12]}",
+        question=question.strip(),
+        depth=depth,
+        sources=json.dumps(sources),
+        status="in_progress",
+        total_papers=settings.DEPTH_COUNTS.get(depth, 12),
+    )
+    job.set_pipeline(_make_pipeline())
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
 
 
 # ─── Status Determination Rules ───────────────────────────────────────────────
@@ -375,6 +395,10 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
                 job.passages_total = accumulated_state.get("passages_total", 0)
 
                 # Persist extracted papers and passages into database
+                current_record_ids = [f"{job_id}::{paper.id}" for paper in ranked_papers]
+                db.query(PaperRecord).filter(
+                    PaperRecord.job_id == job_id, PaperRecord.id.not_in(current_record_ids),
+                ).delete(synchronize_session=False)
                 for p in ranked_papers:
                     passages_dicts = [pass_obj.model_dump() for pass_obj in (p.passages or [])]
                     rec = PaperRecord(
@@ -392,8 +416,6 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
                         passages_json=json.dumps(passages_dicts),
                     )
                     db.merge(rec)
-                db.commit()
-
                 _advance_step(pipeline, "step-3", "step-4")
                 _advance_step(pipeline, "step-4", "step-5")
                 job.set_pipeline(pipeline)
@@ -443,6 +465,9 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
 
                 metrics = _compute_metrics(citations, report) if report else None
                 job.status = accumulated_state.get("status", "completed")
+                if job.status in ("failed", "generation_error"):
+                    _set_step(pipeline, "step-7", "failed")
+                    job.set_pipeline(pipeline)
                 job.failure_reason = accumulated_state.get("failure_reason") or (
                     "; ".join(accumulated_state.get("status_reasons", [])) if accumulated_state.get("status_reasons") else None
                 )
@@ -492,11 +517,40 @@ async def run_research_pipeline(job_id: str, db: Session) -> None:
     Main async research pipeline orchestrator.
     Routes to LangGraph state machine by default (or legacy pipeline if disabled).
     """
-    with retrieval_session():
-        if getattr(settings, "USE_LANGGRAPH", True):
-            await run_langgraph_research_pipeline(job_id, db)
-        else:
-            await run_legacy_research_pipeline(job_id, db)
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(30)
+            try:
+                with Session(bind=db.get_bind()) as progress_db:
+                    running = progress_db.query(ResearchJob).filter_by(id=job_id, status="in_progress")
+                    if not running.update({ResearchJob.updated_at: datetime.now(timezone.utc)}, synchronize_session=False):
+                        return
+                    progress_db.commit()
+            except Exception:
+                logger.warning("Could not update the research job heartbeat for %s", job_id, exc_info=True)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    try:
+        with retrieval_session():
+            if getattr(settings, "USE_LANGGRAPH", True):
+                await run_langgraph_research_pipeline(job_id, db)
+            else:
+                await run_legacy_research_pipeline(job_id, db)
+        if fail_running_job(db, job_id, "The research pipeline exited before publishing a result."):
+            db.commit()
+    except asyncio.CancelledError:
+        db.rollback()
+        if fail_running_job(db, job_id, "The research worker was cancelled before publishing a result."):
+            db.commit()
+        raise
+    except Exception:
+        logger.exception("Research job %s escaped the pipeline failure handler", job_id)
+        db.rollback()
+        if fail_running_job(db, job_id, "The research worker stopped before publishing a result."):
+            db.commit()
+    finally:
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
 
 
 async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
@@ -939,9 +993,12 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
         job.potential_conflicts = metrics.potentialConflicts
         job.citation_coverage = metrics.citationCoverage  # BUG-06 fix: was never written to DB
         job.uncited_sentences = metrics.uncitedSentences  # persist uncited sentence count
-        # B7: Post-Generation Audit & Validation Gate — only on substantive reports with findings.
+        # Summary-only reports also contain factual statements that require an audit.
         from .report_validator import audit_final_report, freeze_audited_report, repair_final_report, validate_report
-        has_findings_content = bool(report.method_comparison or any(s.paragraphs for s in report.findings))
+        has_findings_content = bool(
+            report.executiveSummary or report.conclusion or report.method_comparison
+            or any(s.paragraphs for s in report.findings)
+        )
         if has_findings_content:
             max_rep = int(getattr(settings, "MAX_REPAIRS", 2) or 0)
             rep_idx = 0

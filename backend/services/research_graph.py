@@ -1481,7 +1481,11 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
         report=report,
     )
 
-    if latest_audit is not None:
+    if latest_audit is None and (report is not None or status in ("completed", "completed_with_warnings")):
+        status = "generation_error"
+        failure_reason = "The research pipeline did not produce a final audit."
+        report = None
+    elif latest_audit is not None:
         debug_info["post_audit"] = latest_audit.model_dump()
         debug_info["citation_integrity"] = latest_audit.integrity_ratio or 0.0
         if not latest_audit.passed:

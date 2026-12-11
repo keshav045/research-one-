@@ -259,7 +259,8 @@ def test_comparison_keeps_body_evidence_when_global_search_favors_one_paper(monk
         question, [obj["sub_question"] for obj in objectives], papers, store,
         objectives=objectives, anchor_by_objective=anchors,
     )
-    assert nli_pairs and all(premise == claim for premise, claim in nli_pairs)
+    assert not nli_pairs
+    assert records and all(record.nli_label == "exact_source" for record in records)
     assert set(scoped_queries) >= {paper.id for paper in papers}
     assert {c.objective_id: c.paperId for c in citations} == {oid: paper.id for oid, paper in anchors.items()}
     assert all(item.status == "COVERED" for item in coverage.values())

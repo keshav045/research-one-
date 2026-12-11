@@ -38,6 +38,7 @@ from ..models.schemas import (
     ResearchReport,
 )
 from .nli_verifier import extract_benchmark_names, verified_locator_answers, verified_table_differences, verify_answer_sentences
+from .query_planner import is_single_paper_lookup, ranked_metrics
 from .evidence import (
     classify_source_text_type,
     evidence_dimensions,
@@ -924,6 +925,35 @@ async def synthesize_report(
 
     paper_ids = {paper.id for paper in papers}
     citations = [c for c in citations if c.status == CitationStatus.VERIFIED and c.paperId in paper_ids]
+    requested_ranked_metrics = ranked_metrics(question)
+    ranked_table_lookup = requested_ranked_metrics and is_single_paper_lookup(question) and re.search(r"\btable\b", question, re.I)
+    if ranked_table_lookup:
+        rows_by_table: dict[tuple[str, str, str], dict[str, Citation]] = {}
+        for citation in citations:
+            table = re.search(r"\(Table (\d+), page (\d+)\)\.?$", citation.claim, re.I)
+            if table and " achieves " in citation.claim and requested_ranked_metrics & ranked_metrics(citation.claim):
+                key = (citation.paperId, table[1], table[2])
+                rows_by_table.setdefault(key, {}).setdefault(citation.objective_id or citation.id, citation)
+        citations = list(max(rows_by_table.values(), key=len, default={}).values())
+    single_model_result = None
+    if (
+        re.search(r"\bsingle[- ]model\b", question, re.I)
+        and re.search(r"\b(?:EM|exact match)\b", question, re.I)
+        and re.search(r"\bF1\b", question, re.I)
+        and re.search(r"\btable\b", question, re.I)
+    ):
+        for citation in citations:
+            model, separator, scores = citation.claim.partition(" achieves ")
+            if (
+                separator and re.search(rf"(?<!\w){re.escape(model)}(?!\w)", question, re.I)
+                and re.search(r"\b(?:EM|exact match)\b", scores, re.I)
+                and re.search(r"\bF1\b", scores, re.I)
+                and re.search(r"\bsingle[- ]model\b", scores, re.I)
+                and re.search(r"\(Table \d+, page \d+\)\.?$", scores, re.I)
+            ):
+                single_model_result = citation
+                citations = [citation]
+                break
     locator_answer = None
     if re.search(r"\b(?:per-query|inference)\s+(?:inference\s+)?latency\b", question, re.I):
         tables = set(re.findall(r"\btable\s+(\d+)\b", question.casefold()))
@@ -960,6 +990,15 @@ async def synthesize_report(
     # 1. Generate plain-text claim sentences using reference indices & Milestone 3 gap/conflict context
     table_difference = {}
     table_lookup = None
+    duration_rows: dict[str, Citation] = {}
+    section_refs = set(re.findall(r"\bsection\s+(\d+(?:\.\d+)?)\b", question.casefold()))
+    if section_refs and re.search(r"\b(?:how long|elapsed time|training duration)\b", question, re.I):
+        for citation in citations:
+            if (
+                citation.section_number in section_refs and citation.objective_id
+                and re.search(r"\btrain\w*\b[^.!?]*\b\d+(?:\.\d+)?\s*(?:hours?|days?)\b", citation.claim, re.I)
+            ):
+                duration_rows.setdefault(citation.objective_id, citation)
     if len(method_comparison) == 2 and re.search(r"\b(?:difference|gap)\s+in\s+(?:BLEU|ROUGE)\b", question, re.I):
         verified_results = {row.reported_result for row in method_comparison}
         result_citations = [
@@ -979,7 +1018,22 @@ async def synthesize_report(
             ):
                 table_lookup = citation
                 break
-    if table_difference:
+    elif re.search(r"\bfootnote\b", question, re.I):
+        from .nli_verifier import _norm_dataset_name
+
+        requested_datasets = {_norm_dataset_name(name) for name in extract_benchmark_names(question)}
+        table_lookup = next((
+            c for c in citations if re.match(r"Table \d+ footnote states:", c.claim, re.I)
+            and requested_datasets <= {_norm_dataset_name(name) for name in extract_benchmark_names(c.claim)}
+        ), None)
+    if ranked_table_lookup and citations:
+        raw_claims = " ".join(f"{_cited_claim(c, ref_index[c.paperId])}." for c in citations)
+        writer_provider, writer_model = "deterministic_table", "none"
+    elif ranked_table_lookup:
+        metric = ", ".join(sorted(requested_ranked_metrics))
+        raw_claims = f"Evidence gaps prevented verifying {metric} results from the requested source table."
+        writer_provider, writer_model = "honest_reporting_system", "none"
+    elif table_difference:
         sentence, support = next(iter(table_difference.items()))
         raw_claims = f"{sentence} [{ref_index[support[0].paperId]}]."
         writer_provider, writer_model = "deterministic_table", "none"
@@ -987,9 +1041,13 @@ async def synthesize_report(
         sentence, support = locator_answer
         raw_claims = f"{sentence} [{ref_index[support[0].paperId]}]."
         writer_provider, writer_model = "deterministic_source", "none"
-    elif table_lookup:
-        raw_claims = f"{_cited_claim(table_lookup, ref_index[table_lookup.paperId])}."
+    elif table_lookup or single_model_result:
+        result_citation = table_lookup or single_model_result
+        raw_claims = f"{_cited_claim(result_citation, ref_index[result_citation.paperId])}."
         writer_provider, writer_model = "deterministic_table", "none"
+    elif duration_rows and len(duration_rows) == len(objectives):
+        raw_claims = " ".join(f"{_cited_claim(c, ref_index[c.paperId])}." for c in duration_rows.values())
+        writer_provider, writer_model = "deterministic_source", "none"
     else:
         raw_claims, writer_provider, writer_model = await generate_plain_answer(
             question=question,
@@ -1305,7 +1363,7 @@ async def synthesize_report(
 
     if not exec_sents_clean:
         exec_sents_clean.append(f"Evidence gaps prevented verifying a direct answer for \"{question}\"; inspect the verified sources and limitations below.")
-    exec_summary = " ".join(exec_sents_clean[:3])
+    exec_summary = " ".join(exec_sents_clean if ranked_table_lookup else exec_sents_clean[:3])
     exec_summary = _clean_section_citations(exec_summary)
 
     # Cross-section deduplication: keep exec_summary intact and drop any overlapping sentences > 38 chars from findings

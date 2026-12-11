@@ -50,6 +50,15 @@ preflight → plan_query → retrieve → rerank_fetch → verify_claims
 2. `LANGGRAPH_MAX_RETRIES` and `MAX_REPAIRS` default to `2`. The graph also checks elapsed time and tracked provider requests before scheduling another provider retry through `RUN_BUDGET_SECONDS` and `RUN_MAX_PROVIDER_REQUESTS`.
 3. The final audit checks each citation link, repairs or removes unsupported statements, and recalculates objective coverage from the published evidence. The saved audit snapshot drives the citation integrity shown in the report and UI.
 
+### Job execution and publication
+
+- FastAPI and Streamlit use the same job creation and workflow functions. With the same database URL, Streamlit history can reopen reports produced through FastAPI. The direct graph API runs the same research graph without creating a history record.
+- Each background worker updates its job while it is running. Startup recovery and status reads mark jobs as interrupted after 30 minutes without an update. Cancellation and worker exceptions leave a terminal status and a failure reason.
+- The paper inventory follows the most recent retrieval pass. Empirical reports require a successful final audit. The saved report carries the snapshot used by the export formats.
+- Exact source sentences use direct text matching at the evidence stage. The verifier still checks relevance, attribution, and numerical consistency. NLI evaluates the remaining evidence pairs and synthesized claims.
+
+Workers run inside the application process. Interrupted jobs must be submitted again. The supported persistence backends are SQLite and PostgreSQL.
+
 ---
 
 ## Key Features

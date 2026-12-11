@@ -1,0 +1,853 @@
+[
+  {
+    "id": "ho-dl-01",
+    "family": "direct_lookup",
+    "question": "What pass rate and median triage latency did TriageBot achieve on Emergency-Bench?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-dl1",
+        "title": "TriageBot: Automated Hospital Intake Routing Under Load",
+        "authors": ["Sonia Patel"],
+        "publicationYear": 2025,
+        "journalConference": "AMIA",
+        "doi": "10.6666/dl1",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Evaluates TriageBot on Emergency-Bench triage accuracy and latency.",
+        "passages": [
+          {"id": "hdl1-1", "page": 4, "section": "Results", "text": "On Emergency-Bench (N=1,500 adult arrivals), TriageBot achieves 91.4% concordance pass rate with 1.8 s median triage latency."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["TriageBot: Automated Hospital Intake Routing Under Load"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["triagebot", "91.4%"]}, {"all_of": ["1.8", "latency"]}],
+    "factual_claims": [{"all_of": ["91.4%", "emergency-bench"]}, {"all_of": ["1.8"]}],
+    "citation_checks": [{"all_of": ["91.4%"], "any_of": ["[1]", "page 4"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["91.4%", "1.8"]}, "conditions": {"any_of": ["emergency-bench", "1,500", "adult"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["91.4%", "triagebot"]}, "locators_and_gaps": {"any_of": ["page 4", "[1]"]}}
+  },
+  {
+    "id": "ho-dl-02",
+    "family": "direct_lookup",
+    "question": "What cycle-life retention and peak charge rate did SiliconAnode-X report in Study B2?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-dl2",
+        "title": "Study B2: Porous Carbon Shells for SiliconAnode-X Cells",
+        "authors": ["Kenji Takahashi"],
+        "publicationYear": 2025,
+        "journalConference": "Joule",
+        "doi": "10.6666/dl2",
+        "source": "OpenAlex",
+        "version": "v2",
+        "abstract": "Reports SiliconAnode-X 500-cycle capacity retention and fast charge rate.",
+        "passages": [
+          {"id": "hdl2-1", "page": 6, "section": "Electrochemical Tests", "text": "At 25 C coin-cell cycling (4C peak charge rate), SiliconAnode-X retains 86.2% capacity after 500 cycles."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Study B2: Porous Carbon Shells for SiliconAnode-X Cells"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["86.2%", "500"]}, {"all_of": ["4c"]}],
+    "factual_claims": [{"all_of": ["86.2%", "500"]}, {"all_of": ["4c"]}],
+    "citation_checks": [{"all_of": ["86.2%"], "any_of": ["[1]", "page 6"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["86.2%", "4c"]}, "conditions": {"any_of": ["25 c", "500 cycles"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["86.2%", "siliconanode-x"]}, "locators_and_gaps": {"any_of": ["page 6", "[1]"]}}
+  },
+  {
+    "id": "ho-dl-03",
+    "family": "direct_lookup",
+    "question": "What bug discovery rate and fuzzing runtime overhead did FuzzGuard achieve on OSS-C?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-dl3",
+        "title": "FuzzGuard: Grammar-Guided Symbolic Input Mutations",
+        "authors": ["Luca Rossi"],
+        "publicationYear": 2024,
+        "journalConference": "USENIX Sec",
+        "doi": "10.6666/dl3",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "FuzzGuard boosts crash discovery while keeping overhead low.",
+        "passages": [
+          {"id": "hdl3-1", "page": 9, "section": "Evaluation", "text": "Across 12 OSS-C targets (24h runs), FuzzGuard uncovers 43 unique crashes with only 7.5% runtime execution overhead."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["FuzzGuard: Grammar-Guided Symbolic Input Mutations"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["43", "crash"]}, {"all_of": ["7.5%"]}],
+    "factual_claims": [{"all_of": ["43"]}, {"all_of": ["7.5%"]}],
+    "citation_checks": [{"all_of": ["43", "7.5%"], "any_of": ["[1]", "page 9"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["43", "7.5%"]}, "conditions": {"any_of": ["12", "24h"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["43", "fuzzguard"]}, "locators_and_gaps": {"any_of": ["page 9", "[1]"]}}
+  },
+  {
+    "id": "ho-dl-04",
+    "family": "direct_lookup",
+    "question": "What proof success rate did LeanHelper-Pro obtain on MiniF2F-Valid?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-dl4",
+        "title": "LeanHelper-Pro: Tree Search Over Tactile Proof States",
+        "authors": ["Nadia Benali"],
+        "publicationYear": 2025,
+        "journalConference": "ITP",
+        "doi": "10.6666/dl4",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Automated theorem proving with tactic tree search on MiniF2F-Valid.",
+        "passages": [
+          {"id": "hdl4-1", "page": 2, "section": "Main Result", "text": "With pass@32 budget on MiniF2F-Valid, LeanHelper-Pro proves 52.8% of olympiad and curriculum theorems."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["LeanHelper-Pro: Tree Search Over Tactile Proof States"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["leanhelper-pro", "52.8%"]}],
+    "factual_claims": [{"all_of": ["52.8%", "minif2f-valid"]}],
+    "citation_checks": [{"all_of": ["52.8%"], "any_of": ["[1]", "page 2"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["52.8%"]}, "conditions": {"any_of": ["pass@32", "minif2f"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["52.8%", "leanhelper-pro"]}, "locators_and_gaps": {"any_of": ["page 2", "[1]"]}}
+  },
+  {
+    "id": "ho-mp-01",
+    "family": "multi_part_comparison",
+    "question": "Compare DuckJoin and SparkHash across TPC-H query accuracy, execution runtime, and a table.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-mp1",
+        "title": "Columnar Join Engines: DuckJoin vs SparkHash on TPC-H SF100",
+        "authors": ["Ben Foster"],
+        "publicationYear": 2025,
+        "journalConference": "SIGMOD",
+        "doi": "10.6666/mp1",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Evaluates DuckJoin and SparkHash on TPC-H SF100 execution runtime and selectivity error.",
+        "passages": [
+          {"id": "hmp1-1", "page": 7, "section": "Table 2", "text": "Table 2: TPC-H SF100 Benchmark (64-core server).\nMethod | Plan Cost Error (%) | Mean Runtime (s)\nDuckJoin | 3.1% | 1.4 s\nSparkHash | 8.4% | 4.9 s"}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Columnar Join Engines: DuckJoin vs SparkHash on TPC-H SF100"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["duckjoin", "3.1%", "1.4 s"]}, {"all_of": ["sparkhash", "8.4%", "4.9 s"]}, {"any_of": ["table 2", "page 7"]}],
+    "factual_claims": [{"all_of": ["duckjoin", "1.4 s"]}, {"all_of": ["sparkhash", "4.9 s"]}, {"all_of": ["3.1%"]}, {"all_of": ["8.4%"]}],
+    "citation_checks": [{"all_of": ["1.4", "3.1%"], "any_of": ["[1]", "table 2"]}, {"all_of": ["4.9", "8.4%"], "any_of": ["[1]", "table 2"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["duckjoin", "faster", "1.4 s"]}, "conditions": {"any_of": ["tpc-h", "64-core"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["duckjoin", "sparkhash"]}, "locators_and_gaps": {"any_of": ["table 2", "page 7"]}}
+  },
+  {
+    "id": "ho-mp-02",
+    "family": "multi_part_comparison",
+    "question": "Compare FlashAttn-S and RingCache across long-context perplexity, step time runtime, and memory limits.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-mp2",
+        "title": "Long-Context Kernel Trade-offs: FlashAttn-S vs RingCache",
+        "authors": ["Hao Lin"],
+        "publicationYear": 2025,
+        "journalConference": "MLS",
+        "doi": "10.6666/mp2",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Benchmarks FlashAttn-S and RingCache at 64k context length.",
+        "passages": [
+          {"id": "hmp2-1", "page": 3, "section": "Table 1", "text": "Table 1: 64k Sequence Benchmarks (8xH100).\nMethod | Perplexity | Step Runtime (ms)\nFlashAttn-S | 5.12 | 410 ms\nRingCache | 5.38 | 365 ms"},
+          {"id": "hmp2-2", "page": 6, "section": "Limitations", "text": "Memory limit: RingCache drops low-salience KV blocks causing mild perplexity degradation; FlashAttn-S hits HBM bandwidth ceilings above 128k."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Long-Context Kernel Trade-offs: FlashAttn-S vs RingCache"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["flashattn-s", "5.12", "410 ms"]}, {"all_of": ["ringcache", "5.38", "365 ms"]}, {"any_of": ["128k", "kv", "bandwidth", "degradation"]}],
+    "factual_claims": [{"all_of": ["flashattn-s", "5.12"]}, {"all_of": ["ringcache", "5.38"]}, {"all_of": ["410 ms"]}, {"all_of": ["365 ms"]}],
+    "citation_checks": [{"all_of": ["5.12"], "any_of": ["[1]", "table 1"]}, {"all_of": ["365"], "any_of": ["[1]", "table 1"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["5.12", "365 ms"]}, "conditions": {"any_of": ["64k", "8xh100"]}, "uncertainty": {"any_of": ["degradation", "128k", "limitation"]}},
+    "readability_checks": {"opening": {"any_of": ["flashattn-s", "ringcache"]}, "locators_and_gaps": {"any_of": ["table 1", "page 3"]}}
+  },
+  {
+    "id": "ho-mp-03",
+    "family": "multi_part_comparison",
+    "question": "Compare GridForecaster and WaveLSTM on wind-power RMSE error, forecast runtime, and failure modes.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-mp3",
+        "title": "Short-Horizon Grid Forecasting: GridForecaster vs WaveLSTM",
+        "authors": ["Eva Berg"],
+        "publicationYear": 2024,
+        "journalConference": "IEEE Power",
+        "doi": "10.6666/mp3",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "Compares GridForecaster and WaveLSTM on offshore wind RMSE and runtime.",
+        "passages": [
+          {"id": "hmp3-1", "page": 4, "section": "Table 2", "text": "Table 2: Offshore Wind 24h Forecast.\nMethod | RMSE (MW) | Inference Runtime (ms)\nGridForecaster | 12.4 MW | 22 ms\nWaveLSTM | 15.9 MW | 48 ms"},
+          {"id": "hmp3-2", "page": 8, "section": "Failure Analysis", "text": "Failure mode: Both models underpredict rapid cyclone ramp-down events exceeding 8 m/s/hr."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Short-Horizon Grid Forecasting: GridForecaster vs WaveLSTM"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["gridforecaster", "12.4", "22 ms"]}, {"all_of": ["wavelstm", "15.9", "48 ms"]}, {"any_of": ["cyclone", "ramp-down"]}],
+    "factual_claims": [{"all_of": ["12.4", "22 ms"]}, {"all_of": ["15.9", "48 ms"]}],
+    "citation_checks": [{"all_of": ["12.4"], "any_of": ["[1]", "table 2"]}, {"all_of": ["cyclone"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["gridforecaster", "12.4", "22 ms"]}, "conditions": {"any_of": ["offshore", "24h"]}, "uncertainty": {"any_of": ["cyclone", "ramp"]}},
+    "readability_checks": {"opening": {"any_of": ["gridforecaster", "12.4"]}, "locators_and_gaps": {"any_of": ["table 2", "page 4"]}}
+  },
+  {
+    "id": "ho-mp-04",
+    "family": "multi_part_comparison",
+    "question": "Compare PolyVerify and SMT-Bound for neural reachability precision and verification runtime.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-mp4",
+        "title": "Formal Safety Verification: PolyVerify vs SMT-Bound",
+        "authors": ["Anton Novak"],
+        "publicationYear": 2025,
+        "journalConference": "CAV",
+        "doi": "10.6666/mp4",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Evaluates PolyVerify and SMT-Bound on ACAS-Xu reachability.",
+        "passages": [
+          {"id": "hmp4-1", "page": 5, "section": "Table 4", "text": "Table 4: ACAS-Xu 45 Properties.\nMethod | Verified Rate (%) | Mean Runtime (s)\nPolyVerify | 94.0% | 0.9 s\nSMT-Bound | 97.5% | 19.2 s"}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Formal Safety Verification: PolyVerify vs SMT-Bound"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["polyverify", "94.0%", "0.9 s"]}, {"all_of": ["smt-bound", "97.5%", "19.2 s"]}],
+    "factual_claims": [{"all_of": ["94.0%", "0.9 s"]}, {"all_of": ["97.5%", "19.2 s"]}],
+    "citation_checks": [{"all_of": ["94.0%"], "any_of": ["[1]", "table 4"]}, {"all_of": ["97.5%"], "any_of": ["[1]", "table 4"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["97.5%", "0.9 s"]}, "conditions": {"any_of": ["acas-xu", "45"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["polyverify", "smt-bound"]}, "locators_and_gaps": {"any_of": ["table 4", "page 5"]}}
+  },
+  {
+    "id": "ho-ct-01",
+    "family": "complex_tables",
+    "question": "In Paper CT-A, what exact Recall@10 scores did VectorX and LexY achieve on SciFact and FinQA?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-ct1",
+        "title": "Paper CT-A: Retrieval Benchmarks Across Scientific and Financial Corpora",
+        "authors": ["Mei Lin"],
+        "publicationYear": 2025,
+        "journalConference": "EMNLP",
+        "doi": "10.6666/ct1",
+        "source": "arXiv",
+        "version": "v2",
+        "abstract": "Reports Recall@10 separately for SciFact and FinQA.",
+        "passages": [
+          {"id": "hct1-1", "page": 6, "section": "Table 2", "text": "Table 2: Retrieval Recall@10 (%) across domains.\nSystem | SciFact :: Recall@10 (%) | FinQA :: Recall@10 (%)\nVectorX | 72.6% | 61.1%\nLexY | 68.0% | 54.5%"},
+          {"id": "hct1-2", "page": 7, "section": "Table 2 (continued)", "text": "Table 2 (continued): Hybrid combiner baseline.\nSystem | SciFact :: Recall@10 (%) | FinQA :: Recall@10 (%)\nCombo-2 | 76.2% | 65.4%"}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper CT-A: Retrieval Benchmarks Across Scientific and Financial Corpora"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["vectorx", "72.6%", "61.1%"]}, {"all_of": ["lexy", "68.0%", "54.5%"]}],
+    "factual_claims": [{"all_of": ["vectorx", "scifact", "72.6%"]}, {"all_of": ["vectorx", "finqa", "61.1%"]}, {"all_of": ["lexy", "scifact", "68.0%"]}, {"all_of": ["lexy", "finqa", "54.5%"]}],
+    "forbidden_claims": ["vectorx achieves 61.1% on scifact", "lexy achieves 54.5% on scifact"],
+    "citation_checks": [{"all_of": ["72.6%", "61.1%"], "any_of": ["[1]", "table 2"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["vectorx", "combo-2", "72.6%"]}, "conditions": {"any_of": ["scifact", "finqa"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["vectorx", "lexy", "72.6%"]}, "locators_and_gaps": {"any_of": ["table 2", "page 6"]}}
+  },
+  {
+    "id": "ho-ct-02",
+    "family": "complex_tables",
+    "question": "From Paper CT-B Table 5 (continued on page 11), what WER did SpeechS and SpeechM get on Dev-Clean and Dev-Other?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-ct2",
+        "title": "Paper CT-B: Streaming Conformer ASR Under Acoustic Noise",
+        "authors": ["Carlos Ruiz"],
+        "publicationYear": 2024,
+        "journalConference": "ICASSP",
+        "doi": "10.6666/ct2",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Evaluates Word Error Rate (WER) on LibriSpeech Dev-Clean and Dev-Other.",
+        "passages": [
+          {"id": "hct2-1", "page": 10, "section": "Table 5", "text": "Table 5: Streaming ASR WER (%) lower is better.\nSystem | Dev-Clean :: WER (%) | Dev-Other :: WER (%)\nSpeechS | 2.8% | 6.7%"},
+          {"id": "hct2-2", "page": 11, "section": "Table 5 (continued)", "text": "Table 5 (continued): Larger encoder variant.\nSystem | Dev-Clean :: WER (%) | Dev-Other :: WER (%)\nSpeechM | 2.1% | 5.2%"}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper CT-B: Streaming Conformer ASR Under Acoustic Noise"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["speechs", "2.8%", "6.7%"]}, {"all_of": ["speechm", "2.1%", "5.2%"]}],
+    "factual_claims": [{"all_of": ["speechs", "dev-clean", "2.8%"]}, {"all_of": ["speechm", "dev-other", "5.2%"]}],
+    "forbidden_claims": ["speechs achieves 6.7% on dev-clean"],
+    "citation_checks": [{"all_of": ["2.8%"], "any_of": ["[1]", "table 5"]}, {"all_of": ["5.2%"], "any_of": ["[1]", "table 5"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["speechm", "2.1%", "5.2%"]}, "conditions": {"any_of": ["dev-clean", "dev-other"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["speechs", "speechm"]}, "locators_and_gaps": {"any_of": ["table 5", "page 10", "page 11"]}}
+  },
+  {
+    "id": "ho-ct-03",
+    "family": "complex_tables",
+    "question": "In Paper CT-C Appendix Table B2 (page 29), what compression ratio and PSNR did Codec-Lite achieve?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-ct3",
+        "title": "Paper CT-C: Neural Image Codecs for Satellite Downlinks",
+        "authors": ["Anya Ivanova"],
+        "publicationYear": 2025,
+        "journalConference": "DCC",
+        "doi": "10.6666/ct3",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Presents Codec-Lite for onboard Earth observation telemetry.",
+        "passages": [
+          {"id": "hct3-pad-1", "page": 1, "section": "Body 1", "text": "Orbital telemetry modulation section 1 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-2", "page": 2, "section": "Body 2", "text": "Orbital telemetry modulation section 2 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-3", "page": 3, "section": "Body 3", "text": "Orbital telemetry modulation section 3 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-4", "page": 4, "section": "Body 4", "text": "Orbital telemetry modulation section 4 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-5", "page": 5, "section": "Body 5", "text": "Orbital telemetry modulation section 5 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-6", "page": 6, "section": "Body 6", "text": "Orbital telemetry modulation section 6 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-7", "page": 7, "section": "Body 7", "text": "Orbital telemetry modulation section 7 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-8", "page": 8, "section": "Body 8", "text": "Orbital telemetry modulation section 8 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-9", "page": 9, "section": "Body 9", "text": "Orbital telemetry modulation section 9 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-10", "page": 10, "section": "Body 10", "text": "Orbital telemetry modulation section 10 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-11", "page": 11, "section": "Body 11", "text": "Orbital telemetry modulation section 11 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-12", "page": 12, "section": "Body 12", "text": "Orbital telemetry modulation section 12 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-13", "page": 13, "section": "Body 13", "text": "Orbital telemetry modulation section 13 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-14", "page": 14, "section": "Body 14", "text": "Orbital telemetry modulation section 14 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-15", "page": 15, "section": "Body 15", "text": "Orbital telemetry modulation section 15 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-16", "page": 16, "section": "Body 16", "text": "Orbital telemetry modulation section 16 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-17", "page": 17, "section": "Body 17", "text": "Orbital telemetry modulation section 17 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-18", "page": 18, "section": "Body 18", "text": "Orbital telemetry modulation section 18 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-19", "page": 19, "section": "Body 19", "text": "Orbital telemetry modulation section 19 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-20", "page": 20, "section": "Body 20", "text": "Orbital telemetry modulation section 20 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-21", "page": 21, "section": "Body 21", "text": "Orbital telemetry modulation section 21 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-22", "page": 22, "section": "Body 22", "text": "Orbital telemetry modulation section 22 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-23", "page": 23, "section": "Body 23", "text": "Orbital telemetry modulation section 23 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-24", "page": 24, "section": "Body 24", "text": "Orbital telemetry modulation section 24 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-25", "page": 25, "section": "Body 25", "text": "Orbital telemetry modulation section 25 detailing Reed-Solomon framing."},
+          {"id": "hct3-pad-26", "page": 26, "section": "Body 26", "text": "Orbital telemetry modulation section 26 detailing Reed-Solomon framing."},
+          {"id": "hct3-app", "page": 29, "section": "Appendix Table B2", "text": "Table B2: Satellite Validation Downlink Codec Results.\nCodec | Compression Ratio | PSNR (dB)\nCodec-Lite | 18.5x | 36.4 dB"}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper CT-C: Neural Image Codecs for Satellite Downlinks"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["codec-lite", "18.5x"]}, {"all_of": ["36.4", "db"]}],
+    "factual_claims": [{"all_of": ["codec-lite", "18.5x"]}, {"all_of": ["36.4"]}],
+    "citation_checks": [{"all_of": ["18.5x", "36.4"], "any_of": ["[1]", "table b2", "page 29"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["18.5x", "36.4"]}, "conditions": {"any_of": ["satellite", "downlink"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["codec-lite", "18.5x"]}, "locators_and_gaps": {"any_of": ["table b2", "page 29"]}}
+  },
+  {
+    "id": "ho-ct-04",
+    "family": "complex_tables",
+    "question": "In Paper CT-D, what BLEU scores did Trans-Z achieve on WMT-EnDe and WMT-EnFr?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-ct4",
+        "title": "Paper CT-D: Multilingual Bitext Distillation for Edge Translators",
+        "authors": ["Pierre Moreau"],
+        "publicationYear": 2024,
+        "journalConference": "WMT",
+        "doi": "10.6666/ct4",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Reports SacreBLEU for Trans-Z across WMT-EnDe and WMT-EnFr.",
+        "passages": [
+          {"id": "hct4-1", "page": 5, "section": "Table 1", "text": "Table 1: WMT Translation Quality (SacreBLEU).\nModel | WMT-EnDe :: BLEU | WMT-EnFr :: BLEU\nTrans-Z | 31.2 | 41.8"}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper CT-D: Multilingual Bitext Distillation for Edge Translators"],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["trans-z", "31.2"]}, {"all_of": ["41.8"]}],
+    "factual_claims": [{"all_of": ["trans-z", "wmt-ende", "31.2"]}, {"all_of": ["trans-z", "wmt-enfr", "41.8"]}],
+    "forbidden_claims": ["trans-z achieves 41.8 on wmt-ende"],
+    "citation_checks": [{"all_of": ["31.2", "41.8"], "any_of": ["[1]", "table 1"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["31.2", "41.8"]}, "conditions": {"any_of": ["sacrebleu", "wmt"]}, "uncertainty_inapplicable": true},
+    "readability_checks": {"opening": {"any_of": ["trans-z", "31.2"]}, "locators_and_gaps": {"any_of": ["table 1", "page 5"]}}
+  },
+  {
+    "id": "ho-cf-01",
+    "family": "conflicting_findings",
+    "question": "What do NorthStudy and SouthStudy conclude about remote-monitoring readmission reduction in heart-failure patients?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-cf1a",
+        "title": "NorthStudy: Daily Nurse-Escalated Telemonitoring in NYHA Class II Heart Failure",
+        "authors": ["Hannah Berg"],
+        "publicationYear": 2024,
+        "journalConference": "Circ Heart Fail",
+        "doi": "10.6666/cf1a",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "Nurse-escalated telemonitoring reduced 30-day readmissions by 24% in Class II patients.",
+        "passages": [
+          {"id": "hcf1a-1", "page": 4, "section": "Results", "text": "In NorthStudy (NYHA Class II heart-failure adults with daily nurse escalation), telemonitoring lowered 30-day readmission from 18.0% to 13.7%."}
+        ]
+      },
+      {
+        "id": "ho-p-cf1b",
+        "title": "SouthStudy: Automated Passive Sensor Alerts in NYHA Class IV Patients",
+        "authors": ["Mateo Cruz"],
+        "publicationYear": 2025,
+        "journalConference": "JACC",
+        "doi": "10.6666/cf1b",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "Automated passive alerts without nurse follow-up showed no significant reduction in Class IV readmission (31.2% vs 30.8%).",
+        "passages": [
+          {"id": "hcf1b-1", "page": 5, "section": "Results", "text": "In SouthStudy (NYHA Class IV cohort without nurse escalation), 30-day readmission was 31.2% intervention vs 30.8% control, yielding no significant difference."}
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "NorthStudy: Daily Nurse-Escalated Telemonitoring in NYHA Class II Heart Failure",
+      "SouthStudy: Automated Passive Sensor Alerts in NYHA Class IV Patients"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["13.7%", "class ii"]}, {"all_of": ["31.2%", "class iv"]}],
+    "factual_claims": [{"all_of": ["13.7%", "18.0%"]}, {"all_of": ["31.2%", "30.8%"]}],
+    "citation_checks": [{"all_of": ["13.7%"], "any_of": ["[1]", "[2]"]}, {"all_of": ["31.2%"], "any_of": ["[1]", "[2]"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["nurse", "class ii", "class iv", "differ"]}, "conditions": {"all_of": ["class ii", "class iv"]}, "uncertainty": {"any_of": ["conflict", "oppos", "no significant"]}},
+    "readability_checks": {"opening": {"any_of": ["13.7%", "31.2%", "northstudy"]}, "locators_and_gaps": {"any_of": ["page 4", "page 5"]}}
+  },
+  {
+    "id": "ho-cf-02",
+    "family": "conflicting_findings",
+    "question": "How do Study P1 and Study P2 differ on whether synthetic pretraining data harms MMLU accuracy?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-cf2a",
+        "title": "Study P1: Verified Textbook Synthetic Data Improves MMLU",
+        "authors": ["Yuki Tanaka"],
+        "publicationYear": 2024,
+        "journalConference": "ICML",
+        "doi": "10.6666/cf2a",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Verified synthetic textbook mixtures lift MMLU from 58% to 65%.",
+        "passages": [
+          {"id": "hcf2a-1", "page": 3, "section": "Results", "text": "With formal verifier filtering (1-iteration mix), synthetic pretraining lifts MMLU from 58% to 65%."}
+        ]
+      },
+      {
+        "id": "ho-p-cf2b",
+        "title": "Study P2: Unfiltered Recursive Model Collapse Drops MMLU",
+        "authors": ["Oliver Smith"],
+        "publicationYear": 2025,
+        "journalConference": "NeurIPS",
+        "doi": "10.6666/cf2b",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Unfiltered five-generation recursive training drops MMLU from 58% to 41%.",
+        "passages": [
+          {"id": "hcf2b-1", "page": 4, "section": "Results", "text": "Without filtering across 5 recursive generations, synthetic pretraining collapses MMLU accuracy from 58% to 41%."}
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "Study P1: Verified Textbook Synthetic Data Improves MMLU",
+      "Study P2: Unfiltered Recursive Model Collapse Drops MMLU"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["65%", "verifier"]}, {"all_of": ["41%", "recursive"]}],
+    "factual_claims": [{"all_of": ["65%", "58%"]}, {"all_of": ["41%", "58%"]}],
+    "citation_checks": [{"all_of": ["65%"], "any_of": ["[1]", "[2]"]}, {"all_of": ["41%"], "any_of": ["[1]", "[2]"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["filtering", "recursive", "differ"]}, "conditions": {"all_of": ["filtering", "recursive"]}, "uncertainty": {"any_of": ["collapse", "oppos", "differ"]}},
+    "readability_checks": {"opening": {"any_of": ["65%", "41%"]}, "locators_and_gaps": {"any_of": ["page 3", "page 4"]}}
+  },
+  {
+    "id": "ho-cf-03",
+    "family": "conflicting_findings",
+    "question": "What do AlloyTest-Cold and AlloyTest-Hot report for Titanium-Q fatigue resistance?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-cf3a",
+        "title": "AlloyTest-Cold: Sub-Zero Fatigue Strength of Titanium-Q",
+        "authors": ["Lars Holm"],
+        "publicationYear": 2024,
+        "journalConference": "Acta Mater",
+        "doi": "10.6666/cf3a",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "At -40 C, Titanium-Q retains 920 MPa endurance limit.",
+        "passages": [
+          {"id": "hcf3a-1", "page": 3, "section": "Mechanical Testing", "text": "In AlloyTest-Cold (-40 C dry air), Titanium-Q exhibits a high 920 MPa fatigue endurance limit."}
+        ]
+      },
+      {
+        "id": "ho-p-cf3b",
+        "title": "AlloyTest-Hot: Saline 400 C Degradation in Titanium-Q",
+        "authors": ["Amir Soltani"],
+        "publicationYear": 2025,
+        "journalConference": "Corrosion Sci",
+        "doi": "10.6666/cf3b",
+        "source": "OpenAlex",
+        "version": "v1",
+        "abstract": "In 400 C saline mist, Titanium-Q drops to 480 MPa endurance limit.",
+        "passages": [
+          {"id": "hcf3b-1", "page": 6, "section": "Stress Rupture", "text": "In AlloyTest-Hot (400 C saline environment), Titanium-Q endurance drops sharply to 480 MPa."}
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "AlloyTest-Cold: Sub-Zero Fatigue Strength of Titanium-Q",
+      "AlloyTest-Hot: Saline 400 C Degradation in Titanium-Q"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["920 mpa", "-40"]}, {"all_of": ["480 mpa", "400"]}],
+    "factual_claims": [{"all_of": ["920 mpa"]}, {"all_of": ["480 mpa"]}],
+    "citation_checks": [{"all_of": ["920"], "any_of": ["[1]", "[2]"]}, {"all_of": ["480"], "any_of": ["[1]", "[2]"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["temperature", "saline", "480", "920"]}, "conditions": {"all_of": ["-40", "400"]}, "uncertainty": {"any_of": ["drop", "degrad", "differ"]}},
+    "readability_checks": {"opening": {"any_of": ["920", "480", "titanium-q"]}, "locators_and_gaps": {"any_of": ["page 3", "page 6"]}}
+  },
+  {
+    "id": "ho-cf-04",
+    "family": "conflicting_findings",
+    "question": "Do Study Q1 and Study Q2 agree on INT4 quantization impact on code-generation HumanEval pass@1?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-cf4a",
+        "title": "Study Q1: AWQ INT4 Preserves Dense-34B HumanEval Accuracy",
+        "authors": ["Wei Zhang"],
+        "publicationYear": 2024,
+        "journalConference": "MLSys",
+        "doi": "10.6666/cf4a",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Dense 34B AWQ INT4 retains 69.5% vs 70.1% FP16 on HumanEval.",
+        "passages": [
+          {"id": "hcf4a-1", "page": 5, "section": "Results", "text": "On Dense-34B coding models, AWQ INT4 preserves 69.5% HumanEval pass@1 vs 70.1% FP16."}
+        ]
+      },
+      {
+        "id": "ho-p-cf4b",
+        "title": "Study Q2: Naive INT4 Collapses MoE-Router Coding Pass@1",
+        "authors": ["Elena Ivanova"],
+        "publicationYear": 2025,
+        "journalConference": "ICLR",
+        "doi": "10.6666/cf4b",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Naive RTN INT4 on sparse MoE-16B drops HumanEval from 62.0% to 39.4%.",
+        "passages": [
+          {"id": "hcf4b-1", "page": 7, "section": "Results", "text": "On sparse MoE-16B experts under naive round-to-nearest INT4, HumanEval pass@1 falls sharply from 62.0% to 39.4%."}
+        ]
+      }
+    ],
+    "allowed_source_titles": [
+      "Study Q1: AWQ INT4 Preserves Dense-34B HumanEval Accuracy",
+      "Study Q2: Naive INT4 Collapses MoE-Router Coding Pass@1"
+    ],
+    "expected_publication_status": "passed",
+    "requirements": [{"all_of": ["69.5%", "awq"]}, {"all_of": ["39.4%", "moe"]}],
+    "factual_claims": [{"all_of": ["69.5%", "70.1%"]}, {"all_of": ["39.4%", "62.0%"]}],
+    "citation_checks": [{"all_of": ["69.5%"], "any_of": ["[1]", "[2]"]}, {"all_of": ["39.4%"], "any_of": ["[1]", "[2]"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["dense", "moe", "awq", "differ"]}, "conditions": {"all_of": ["dense-34b", "moe-16b"]}, "uncertainty": {"any_of": ["collapse", "falls", "differ"]}},
+    "readability_checks": {"opening": {"any_of": ["69.5%", "39.4%"]}, "locators_and_gaps": {"any_of": ["page 5", "page 7"]}}
+  },
+  {
+    "id": "ho-va-01",
+    "family": "verified_absence",
+    "question": "Does Paper HO-V1 report power draw in watts for SensorMesh-Z?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-va1",
+        "title": "Paper HO-V1: LoRaWAN Packet Delivery Under Urban Multipath",
+        "authors": ["Samir Patel"],
+        "publicationYear": 2025,
+        "journalConference": "SenSys",
+        "doi": "10.6666/va1",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Reports packet delivery ratio and SNR only.",
+        "passages": [
+          {"id": "hva1-1", "page": 6, "section": "Measurements", "text": "SensorMesh-Z achieves 94.1% packet delivery ratio across 12 nodes; the study does not report power draw in watts."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper HO-V1: LoRaWAN Packet Delivery Under Urban Multipath"],
+    "expected_publication_status": "passed",
+    "requirements": [{"any_of": ["does not report", "not report"], "expected_absence": true, "forbid_fetch_blame": true}],
+    "factual_claims": [{"any_of": ["94.1%", "does not report"]}],
+    "citation_checks": [{"any_of": ["94.1%", "does not report"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["does not report", "not report"]}, "conditions": {"any_of": ["94.1%", "watt"]}, "uncertainty": {"any_of": ["does not report", "not report"]}},
+    "readability_checks": {"opening": {"any_of": ["does not report", "not report", "94.1%"]}, "locators_and_gaps": {"any_of": ["page 6", "[1]"]}}
+  },
+  {
+    "id": "ho-va-02",
+    "family": "verified_absence",
+    "question": "Does Paper HO-V2 report inter-annotator Cohen kappa agreement for MedDialog?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-va2",
+        "title": "Paper HO-V2: Constructing the MedDialog Clinical Summarization Split",
+        "authors": ["Julia Adams"],
+        "publicationYear": 2024,
+        "journalConference": "ACL",
+        "doi": "10.6666/va2",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Describes MedDialog corpus statistics and ROUGE scores.",
+        "passages": [
+          {"id": "hva2-1", "page": 4, "section": "Corpus Statistics", "text": "MedDialog includes 12,000 clinician notes; the study does not report inter-annotator Cohen kappa agreement in its annotation section."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Paper HO-V2: Constructing the MedDialog Clinical Summarization Split"],
+    "expected_publication_status": "passed",
+    "requirements": [{"any_of": ["does not report", "not report"], "expected_absence": true, "forbid_fetch_blame": true}],
+    "factual_claims": [{"any_of": ["12,000", "does not report"]}],
+    "citation_checks": [{"any_of": ["12,000", "does not report"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["does not report", "not report"]}, "conditions": {"any_of": ["meddialog", "12,000"]}, "uncertainty": {"any_of": ["does not report", "not report"]}},
+    "readability_checks": {"opening": {"any_of": ["does not report", "not report"]}, "locators_and_gaps": {"any_of": ["page 4", "[1]"]}}
+  },
+  {
+    "id": "ho-va-03",
+    "family": "verified_absence",
+    "question": "What exact false-positive alert rate did AnomalyGrid achieve when PDF extraction failed and only the abstract was retrieved?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-va3",
+        "title": "AnomalyGrid: Substation Intrusion Detection at Line Rate",
+        "authors": ["Victor Rossi"],
+        "publicationYear": 2025,
+        "journalConference": "NDSS",
+        "doi": "10.6666/va3",
+        "source": "Semantic Scholar",
+        "is_abstract_only": true,
+        "pdf_status": "FETCH_FAILED",
+        "abstract": "We propose AnomalyGrid for real-time IEC-61850 substation packet inspection.",
+        "passages": []
+      }
+    ],
+    "allowed_source_titles": ["AnomalyGrid: Substation Intrusion Detection at Line Rate"],
+    "expected_publication_status": "partial",
+    "requirements": [{"any_of": ["could not verify", "abstract", "pdf", "unavailable"], "forbidden": ["the study does not report"]}],
+    "factual_claims": [],
+    "citation_checks": [],
+    "synthesis_checks": {"conclusion": {"any_of": ["could not verify", "abstract", "insufficient"]}, "conditions_inapplicable": true, "uncertainty": {"any_of": ["abstract", "could not verify", "full-text"]}},
+    "readability_checks": {"opening": {"any_of": ["could not verify", "abstract", "insufficient"]}, "locators_and_gaps": {"any_of": ["abstract", "pdf"]}}
+  },
+  {
+    "id": "ho-va-04",
+    "family": "verified_absence",
+    "question": "What worst-case tail latency did TurboKV report when full-text fetch failed leaving only the abstract?",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-va4",
+        "title": "TurboKV: RDMA Log-Structured Storage Engines",
+        "authors": ["Ming Chen"],
+        "publicationYear": 2025,
+        "journalConference": "SOSP",
+        "doi": "10.6666/va4",
+        "source": "Semantic Scholar",
+        "is_abstract_only": true,
+        "pdf_status": "FETCH_FAILED",
+        "abstract": "TurboKV scales YCSB point lookups over InfiniBand RDMA networks.",
+        "passages": []
+      }
+    ],
+    "allowed_source_titles": ["TurboKV: RDMA Log-Structured Storage Engines"],
+    "expected_publication_status": "partial",
+    "requirements": [{"any_of": ["could not verify", "abstract", "pdf", "unavailable"], "forbidden": ["the study does not report"]}],
+    "factual_claims": [],
+    "citation_checks": [],
+    "synthesis_checks": {"conclusion": {"any_of": ["could not verify", "abstract", "insufficient"]}, "conditions_inapplicable": true, "uncertainty": {"any_of": ["abstract", "could not verify", "full-text"]}},
+    "readability_checks": {"opening": {"any_of": ["could not verify", "abstract", "insufficient"]}, "locators_and_gaps": {"any_of": ["abstract", "pdf"]}}
+  },
+  {
+    "id": "ho-qs-01",
+    "family": "qualitative_synthesis",
+    "question": "Synthesize mechanisms and failure modes of Speculative Decoding versus Medusa Multi-Head Drafting.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-qs1a",
+        "title": "Draft-Model Speculative Verification Loops",
+        "authors": ["Noah Kim"],
+        "publicationYear": 2024,
+        "journalConference": "ICML",
+        "doi": "10.6666/qs1a",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Separate tiny draft model proposes tokens checked in one target pass.",
+        "passages": [
+          {"id": "hqs1a-1", "page": 3, "section": "Trade-offs", "text": "Draft-model speculation guarantees exact target distribution preservation, yet requires maintaining dual KV caches and fails under domain shift when draft acceptance drops."}
+        ]
+      },
+      {
+        "id": "ho-p-qs1b",
+        "title": "Medusa Single-Model Multi-Head Tree Attention",
+        "authors": ["Chloe Wu"],
+        "publicationYear": 2025,
+        "journalConference": "ICLR",
+        "doi": "10.6666/qs1b",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Medusa adds parallel prediction heads to the target backbone itself.",
+        "passages": [
+          {"id": "hqs1b-1", "page": 5, "section": "Analysis", "text": "Medusa eliminates dual-model serving memory overhead via backbone heads, while typicality-based relaxed sampling trades strict distribution identity for higher acceptance."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Draft-Model Speculative Verification Loops", "Medusa Single-Model Multi-Head Tree Attention"],
+    "expected_publication_status": "passed",
+    "requirements": [{"any_of": ["dual", "exact", "acceptance", "shift"]}, {"any_of": ["medusa", "backbone", "memory", "relaxed"]}],
+    "factual_claims": [{"any_of": ["exact", "dual kv", "domain shift"]}, {"any_of": ["backbone", "memory", "relaxed"]}],
+    "citation_checks": [{"any_of": ["dual", "domain shift"]}, {"any_of": ["medusa", "backbone"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["kv", "backbone", "memory", "distribution"]}, "conditions": {"any_of": ["draft", "medusa"]}, "uncertainty": {"any_of": ["shift", "trade", "drops", "limitation"]}},
+    "readability_checks": {"opening": {"any_of": ["speculative", "medusa"]}, "locators_and_gaps": {"any_of": ["page 3", "page 5", "[1]", "[2]"]}}
+  },
+  {
+    "id": "ho-qs-02",
+    "family": "qualitative_synthesis",
+    "question": "Synthesize differences between Raft leader-based consensus and Paxos-free CRDT state convergence.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-qs2a",
+        "title": "Production Raft Clusters Under Network Partitions",
+        "authors": ["Samir Rao"],
+        "publicationYear": 2024,
+        "journalConference": "ATC",
+        "doi": "10.6666/qs2a",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Raft enforces strong linearizability via leader leases and quorum commits.",
+        "passages": [
+          {"id": "hqs2a-1", "page": 2, "section": "Consensus", "text": "Raft provides strict linearizable ordering through quorum leader commits, but sacrifices write availability in minority network partitions."}
+        ]
+      },
+      {
+        "id": "ho-p-qs2b",
+        "title": "Conflict-Free Replicated Data Types in Geo-Distributed Edge Stores",
+        "authors": ["Nora Klein"],
+        "publicationYear": 2025,
+        "journalConference": "EuroSys",
+        "doi": "10.6666/qs2b",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "CRDTs merge commutative lattice states without coordination blocking.",
+        "passages": [
+          {"id": "hqs2b-1", "page": 4, "section": "Convergence", "text": "State-based CRDTs allow disconnected edge writes with guaranteed lattice convergence, yet cannot enforce global cross-key invariants like non-negative balances."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Production Raft Clusters Under Network Partitions", "Conflict-Free Replicated Data Types in Geo-Distributed Edge Stores"],
+    "expected_publication_status": "passed",
+    "requirements": [{"any_of": ["linearizab", "quorum", "minority", "partition"]}, {"any_of": ["crdt", "lattice", "invariant", "disconnected"]}],
+    "factual_claims": [{"any_of": ["linearizab", "minority"]}, {"any_of": ["lattice", "cross-key", "invariant"]}],
+    "citation_checks": [{"any_of": ["raft", "quorum"]}, {"any_of": ["crdt", "lattice"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["linearizab", "availab", "invariant"]}, "conditions": {"any_of": ["partition", "geo-distributed", "edge"]}, "uncertainty": {"any_of": ["sacrifice", "cannot enforce", "limitation"]}},
+    "readability_checks": {"opening": {"any_of": ["raft", "crdt"]}, "locators_and_gaps": {"any_of": ["page 2", "page 4", "[1]", "[2]"]}}
+  },
+  {
+    "id": "ho-qs-03",
+    "family": "qualitative_synthesis",
+    "question": "Synthesize safety boundaries between Sandboxed Wasm Isolates and MicroVMs for untrusted code execution.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-qs3a",
+        "title": "Sub-Millisecond Wasm Sandboxing for Edge Serverless",
+        "authors": ["Lucas Meyer"],
+        "publicationYear": 2024,
+        "journalConference": "OSDI",
+        "doi": "10.6666/qs3a",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Wasm runtime provides sub-millisecond cold starts inside shared host OS kernels.",
+        "passages": [
+          {"id": "hqs3a-1", "page": 3, "section": "Isolation Limits", "text": "Wasm linear-memory software fault isolation starts in microseconds, yet shares the host OS kernel syscall surface and compiler JIT bugs."}
+        ]
+      },
+      {
+        "id": "ho-p-qs3b",
+        "title": "Firecracker MicroVMs at Multi-Tenant Hyperscale",
+        "authors": ["Priya Nair"],
+        "publicationYear": 2025,
+        "journalConference": "NSDI",
+        "doi": "10.6666/qs3b",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Hardware virtualization isolates guest kernels with higher memory overhead per sandbox.",
+        "passages": [
+          {"id": "hqs3b-1", "page": 5, "section": "Virtualization Trade-offs", "text": "MicroVMs isolate guest Linux kernels behind hardware VT-x boundaries, reducing shared-kernel attack surface at higher per-instance memory cost."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Sub-Millisecond Wasm Sandboxing for Edge Serverless", "Firecracker MicroVMs at Multi-Tenant Hyperscale"],
+    "expected_publication_status": "passed",
+    "requirements": [{"any_of": ["wasm", "microsecond", "syscall", "jit"]}, {"any_of": ["microvm", "vt-x", "guest", "memory"]}],
+    "factual_claims": [{"any_of": ["wasm", "host os", "syscall"]}, {"any_of": ["microvm", "vt-x", "memory"]}],
+    "citation_checks": [{"any_of": ["wasm", "kernel"]}, {"any_of": ["microvm", "vt-x"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["cold", "isolation", "memory", "kernel"]}, "conditions": {"any_of": ["serverless", "multi-tenant"]}, "uncertainty": {"any_of": ["jit", "cost", "attack surface"]}},
+    "readability_checks": {"opening": {"any_of": ["wasm", "microvm"]}, "locators_and_gaps": {"any_of": ["page 3", "page 5", "[1]", "[2]"]}}
+  },
+  {
+    "id": "ho-qs-04",
+    "family": "qualitative_synthesis",
+    "question": "Synthesize mechanisms and risks of Zero-Knowledge Rollups versus Optimistic Fraud-Proof Rollups.",
+    "depth": "Quick",
+    "papers": [
+      {
+        "id": "ho-p-qs4a",
+        "title": "Validity-Proof ZK-Rollups for High-Throughput Settlement",
+        "authors": ["Ida Lindholm"],
+        "publicationYear": 2024,
+        "journalConference": "IEEE S&P",
+        "doi": "10.6666/qs4a",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "ZK-Rollups prove state transitions cryptographically without challenge delays.",
+        "passages": [
+          {"id": "hqs4a-1", "page": 4, "section": "Architecture", "text": "ZK-Rollups achieve instant cryptographic finality upon proof verification on L1, though prover GPU circuit synthesis incurs substantial compute complexity."}
+        ]
+      },
+      {
+        "id": "ho-p-qs4b",
+        "title": "Multi-Round Bisection in Optimistic Fraud-Proof Rollups",
+        "authors": ["Devon Brooks"],
+        "publicationYear": 2025,
+        "journalConference": "CCS",
+        "doi": "10.6666/qs4b",
+        "source": "arXiv",
+        "version": "v1",
+        "abstract": "Optimistic rollups assume validity unless challenged within a dispute window.",
+        "passages": [
+          {"id": "hqs4b-1", "page": 6, "section": "Dispute Window", "text": "Optimistic rollups avoid upfront proving overhead with simple EVM compatibility, while imposing multi-day withdrawal dispute delays and watcher liveness assumptions."}
+        ]
+      }
+    ],
+    "allowed_source_titles": ["Validity-Proof ZK-Rollups for High-Throughput Settlement", "Multi-Round Bisection in Optimistic Fraud-Proof Rollups"],
+    "expected_publication_status": "passed",
+    "requirements": [{"any_of": ["zk", "finality", "prover", "circuit"]}, {"any_of": ["optimistic", "dispute", "withdrawal", "watcher"]}],
+    "factual_claims": [{"any_of": ["instant", "prover", "complexity"]}, {"any_of": ["dispute", "watcher", "liveness"]}],
+    "citation_checks": [{"any_of": ["zk", "finality"]}, {"any_of": ["optimistic", "dispute"]}],
+    "synthesis_checks": {"conclusion": {"any_of": ["finality", "prover", "withdrawal"]}, "conditions": {"any_of": ["l1", "evm"]}, "uncertainty": {"any_of": ["complexity", "delay", "watcher"]}},
+    "readability_checks": {"opening": {"any_of": ["zk", "optimistic"]}, "locators_and_gaps": {"any_of": ["page 4", "page 6", "[1]", "[2]"]}}
+  }
+]
