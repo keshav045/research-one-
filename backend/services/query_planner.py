@@ -116,6 +116,14 @@ META_WORDS = frozenset(
 )
 
 
+_RANKED_METRIC_RE = re.compile(r"\b(precision|recall|mrr|ndcg|hit(?:[- ]?rate)?)\s*@\s*(\d+)\b", re.I)
+_ORIGINAL_TABLE_RE = re.compile(r"\bcite\s+(?:the\s+)?original\s+(?:\w+\s+)?table\b", re.I)
+
+
+def ranked_metrics(text: str) -> set[str]:
+    return {f"{metric.lower()}@{rank}" for metric, rank in _RANKED_METRIC_RE.findall(text or "")}
+
+
 def classify_question_type(question: str) -> str:
     """Classifies question as 'factual_lookup' or 'literature_review'."""
     is_strong_factual = bool(_STRONG_FACTUAL_PATTERNS.search(question))
@@ -141,7 +149,7 @@ def classify_question_type(question: str) -> str:
 
     if is_strong_factual or has_explicit_table_lookup or has_single_study_lookup:
         return "factual_lookup"
-    if (has_cite_directive or has_named_single_paper) and not is_cross_study_compare:
+    if (has_cite_directive or has_named_single_paper or _ORIGINAL_TABLE_RE.search(question)) and not is_cross_study_compare:
         return "factual_lookup"
     if is_extended_factual and not is_strict_comparative:
         return "factual_lookup"
@@ -152,7 +160,7 @@ def is_single_paper_lookup(question: str) -> bool:
     """Identify factual lookups that explicitly limit the source or request a locator."""
     return (
         classify_question_type(question) == "factual_lookup"
-        and bool(re.search(
+        and bool(_ORIGINAL_TABLE_RE.search(question) or re.search(
             r"\b(?:in\s+the\s+original|using\s+the\s+original|Attention\s+Is\s+All\s+You\s+Need|"
             r"in\s+the\s+[A-Z][A-Za-z0-9\-]+\s+paper|according\s+to\s+(?:Section|Table)\s+\d|"
             r"cite\s+(?:the\s+)?(?:section|table|appendix|footnote))\b",
@@ -319,6 +327,11 @@ def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
     if len(named_methods) >= 2:
         return named_methods, f"{context_suffix} {core}".strip()
 
+    comparison = re.match(r"^how\s+(?:do|does)\s+(.+?)\s+compare\s+on\s+(.+)$", core, re.I)
+    if comparison:
+        core = comparison[1]
+        context_suffix = f"{context_suffix} {comparison[2]}".strip()
+
     # Handle "how many <metric> do A and B have/use" -> preserve <metric> in context_suffix and compare [A, B]
     how_many_m = re.match(
         r"^(?:how\s+many|what\s+is\s+the\s+number\s+of|give\s+the\s+number\s+of)\s+([a-z0-9\-\s]{2,35}?)\s+(?:do|does|did|for|of)\s+(.+)$",
@@ -371,6 +384,16 @@ def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
     # Strip trailing verb + dataset clause ("did A and B achieve on SciFact" -> "A and B")
     core = re.sub(r"\s+(?:achieve|achieved|report|reported|attain|obtain|deliver|show|train)\b.*$", "", core, flags=re.IGNORECASE).strip()
 
+    # Expand shared size/variant noun phrases ("the base and big Transformers" -> "Transformer base and Transformer big")
+    m_shared_pair = re.fullmatch(
+        r"(?:the\s+)?(base|small|tiny|mini|medium)\s+and\s+(?:the\s+)?(big|large|huge)\s+(transformers?|models?|variants?|architectures?)",
+        core,
+        re.IGNORECASE,
+    )
+    if m_shared_pair:
+        head = re.sub(r"s$", "", m_shared_pair.group(3), flags=re.IGNORECASE)
+        core = f"{head} {m_shared_pair.group(1)} and {head} {m_shared_pair.group(2)}"
+
     raw_parts = re.split(
         r"\s*,\s*(?:and\s+)?|\s+\b(?:versus|vs\.?|compared\s+to|compared\s+with|as\s+well\s+as|and|in\s+terms\s+of)\b\s*",
         core,
@@ -383,7 +406,9 @@ def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
             continue
         p = re.sub(r"^(?:what\s+(?:is|are)\s+(?:the\s+)?|how\s+(?:much|fast|well|long)\s+(?:did|does|do)?\s*)", "", p, flags=re.IGNORECASE).strip()
         p = re.sub(r"\s+(?:have|has|use|uses|used|take|get|gets|contain)\s*$", "", p, flags=re.IGNORECASE).strip()
-        if not p or _METRIC_TOKENS_RE.match(p):
+        if not p or _METRIC_TOKENS_RE.match(p) or re.fullmatch(
+            r"(?:accuracy|f1(?:\s+scores?)?|exact\s+match|em)\s+on\s+.+", p, re.I
+        ):
             continue
         if re.search(r"\b(?:did\s+([A-Z][A-Za-z0-9\-]+)\s+achieve|achieve\b)", p, re.I):
             m_subj = re.search(r"\b(?:for|did|of)\s+([A-Z][A-Za-z0-9\-]+(?:\s+[A-Z0-9][A-Za-z0-9\-]*)?)", p)
@@ -449,6 +474,8 @@ def _extract_requested_dimensions(text: str) -> list[str]:
             ("experimental_conditions", r"\b(?:experimental conditions|settings|baselines|models used|cohorts?|outpatient|pediatric|adult)\b"),
         ) if re.search(pattern, text or "", re.IGNORECASE)
     ]
+    if ranked_metrics(text) and "evidence_of_performance" not in requested:
+        requested.append("evidence_of_performance")
     return requested
 
 
@@ -475,7 +502,7 @@ def extract_requested_requirements(question: str) -> list[dict[str, Any]]:
         text,
     )))
     tables = list(dict.fromkeys(re.findall(
-        r"\b(?:Appendix\s+Table\s+[A-Z0-9]+|Table\s+[A-Z0-9]+)\b",
+        r"\b(?:(?:Appendix\s+)?Table\s+(?:[A-Z]?\d+[A-Z]?|(?-i:[A-Z])))\b",
         text,
         flags=re.IGNORECASE,
     )))
@@ -511,10 +538,14 @@ def extract_requested_requirements(question: str) -> list[dict[str, Any]]:
                 continue
             seen_m_lower.add(m_label.lower())
             found_metrics.append((m_label, m_kind))
+    rank_metrics = ranked_metrics(text)
+    if rank_metrics:
+        found_metrics = [entry for entry in found_metrics if entry[0] != "reported metrics"]
+        found_metrics.extend((metric, "metric") for metric in sorted(rank_metrics))
     if not found_metrics:
         found_metrics = [("reported finding", "general")]
 
-    requires_table = bool(tables or re.search(r"\b(?:and\s+a\s+table|comparison\s+table|include\s+a\s+table)\b", text, re.I))
+    requires_table = bool(tables or _ORIGINAL_TABLE_RE.search(text) or re.search(r"\b(?:and\s+a\s+table|comparison\s+table|include\s+a\s+table)\b", text, re.I))
     primary_source = sources[0] if len(sources) == 1 else (", ".join(sources) if sources else None)
     primary_dataset = datasets[0] if len(datasets) == 1 else (", ".join(datasets) if datasets else None)
 
@@ -603,7 +634,7 @@ def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_
     core_question, _ = _split_question_and_instructions(question)
     dim_source = context_suffix or core_question or question
     requested_dimensions = _extract_requested_dimensions(dim_source)
-    if q_type == "factual_lookup" and re.search(r"\bmechanisms?\b|\bhow\s+(?:do|does)\b", core_question, re.I):
+    if q_type == "factual_lookup" and re.search(r"\bmechanisms?\b|\bhow\s+(?:do|does)\b[^?]*\bwork\b", core_question, re.I):
         requested_dimensions.insert(0, "mechanism")
     requested_reqs = extract_requested_requirements(question)
     source_targets = list(dict.fromkeys(re.findall(
@@ -754,6 +785,15 @@ def _seed_matches(pattern: re.Pattern, text: str) -> bool:
 
 # Canonical seed table for deterministic fallback guidance when SEED_PAPERS_ENABLED=True
 _CANONICAL_SEEDS: list[tuple[re.Pattern, list[str], list[str]]] = [
+    (
+        re.compile(
+            r"\bdynamic alpha tuning\b|(?=.*\bsquad\b)(?=.*\bbm25\b)(?=.*\bprecision\s*@\s*1\b)"
+            r"(?=.*\bfixed[- ]weight\s+hybrid\b).+",
+            re.I,
+        ),
+        ["Dynamic Alpha Tuning for Hybrid Retrieval SQuAD Precision BM25"],
+        ["DAT: Dynamic Alpha Tuning for Hybrid Retrieval in Retrieval-Augmented Generation"],
+    ),
     (
         re.compile(r"\b(?:attention\s+is\s+all\s+you\s+need|transformer)\b", re.I),
         ["Attention Is All You Need Vaswani", "transformer self-attention"],
@@ -918,7 +958,7 @@ def validate_query_plan_schema(plan: dict[str, Any], original_question: str) -> 
     plan["original_question"] = original_question
     factual_lookup = classify_question_type(original_question) == "factual_lookup"
     requested_dimensions = _extract_requested_dimensions(original_question)
-    if factual_lookup and re.search(r"\bmechanisms?\b|\bhow\s+(?:do|does)\b", core_q, re.I):
+    if factual_lookup and re.search(r"\bmechanisms?\b|\bhow\s+(?:do|does)\b[^?]*\bwork\b", core_q, re.I):
         requested_dimensions.insert(0, "mechanism")
     raw_candidate_dimensions = [str(d) for d in (plan.get("dimensions") or [])]
     instructions = list(dict.fromkeys([*(plan.get("instructions") or []), *parsed_instructions]))

@@ -489,11 +489,14 @@ async def select_anchor_paper(
     # 1b. Exact or canonical prefix title-guess match (>= min_citations)
     valid_guesses = validate_title_guesses(title_guesses) if title_guesses else []
     if valid_guesses:
+        from .query_planner import is_single_paper_lookup
+
         norm_guesses = [normalize_paper_title(g) for g in valid_guesses if normalize_paper_title(g)]
+        scoped_lookup = len(norm_guesses) == 1 and is_single_paper_lookup(question)
         exact_matches: list[Paper] = []
         for p in papers:
             p_norm = normalize_paper_title(p.title)
-            if not p_norm or get_cites(p) < min_citations:
+            if not p_norm or (get_cites(p) < min_citations and not (scoped_lookup and p_norm in norm_guesses)):
                 continue
             is_guess_match = p_norm in norm_guesses or any(
                 len(g.split()) >= 4 and (p_norm.startswith(g) or g.startswith(p_norm))
@@ -512,7 +515,10 @@ async def select_anchor_paper(
             if check_derivative_guard(best_anchor.title, question):
                 conf = "uncertain"
                 conf_note = f"Derivative variant detected in anchor title: '{best_anchor.title}'"
-            logger.info("[Anchor] Rule 'exact_title_guess' selected anchor: '%s' (cites=%d >= %d, conf=%s)", best_anchor.title, get_cites(best_anchor), min_citations, conf)
+            logger.info(
+                "[Anchor] Rule 'exact_title_guess' selected anchor: '%s' (cites=%d, source_scoped=%s, conf=%s)",
+                best_anchor.title, get_cites(best_anchor), scoped_lookup, conf,
+            )
             return best_anchor, papers, {
                 "anchor_paper_id": best_anchor.id,
                 "anchor_paper_title": best_anchor.title,
@@ -1210,7 +1216,8 @@ def rank_papers(
         _biomed_paper_markers = (
             "deseq2", "rna-seq", "differential gene expression", "fold change and dispersion",
             "transcriptome", "genomic", "genome-wide", "clinical trial", "patients",
-            "oncology", "carcinoma", "prisma", "cohort study", "biopsy", "pathogen",
+            "oncology", "carcinoma", "cancer genetics", "cancer-genetics", "electronic health records",
+            "prisma", "cohort study", "biopsy", "pathogen",
         )
         q_low_full = question.lower()
         is_biomed_q = any(bt in q_low_full for bt in _biomed_query_terms)

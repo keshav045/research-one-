@@ -177,7 +177,7 @@ def _get_cache_conn() -> sqlite3.Connection:
     return conn
 
 
-def _get_cached_response(source: str, query: str) -> Optional[list[dict]]:
+def _get_cached_response(source: str, query: str, allow_stale: bool = False) -> Optional[list[dict]]:
     if getattr(settings, "DISABLE_CACHE", False):
         return None
     try:
@@ -191,16 +191,16 @@ def _get_cached_response(source: str, query: str) -> Optional[list[dict]]:
         conn.close()
         if row:
             raw_json, created_at = row
-            # Check 24-hour TTL
+            # Check 24-hour TTL unless stale fallback is requested during provider 429/errors
             try:
                 created_dt = datetime.fromisoformat(created_at.replace(" ", "T"))
                 # Treat stored naive timestamp as UTC for comparison
                 if created_dt.tzinfo is None:
                     created_dt = created_dt.replace(tzinfo=timezone.utc)
-                if offline_evaluation.get() or datetime.now(timezone.utc) - created_dt < timedelta(hours=24):
+                if allow_stale or offline_evaluation.get() or datetime.now(timezone.utc) - created_dt < timedelta(hours=24):
                     parsed = json.loads(raw_json)
                     if parsed:
-                        logger.info("[Cache] Hit for %s: '%s'", source, query[:50])
+                        logger.info("[Cache] Hit for %s%s: '%s'", source, " (stale-fallback)" if allow_stale else "", query[:50])
                         return parsed
             except Exception:
                 parsed = json.loads(raw_json)
@@ -287,6 +287,8 @@ class S2RateLimiter:
 
 _s2_limiter = S2RateLimiter()
 _last_arxiv_call_time = 0.0
+_arxiv_cooldown_until = 0.0
+_oa_cooldown_until = 0.0
 _retrieval_state_lock = threading.Lock()
 
 
@@ -304,6 +306,8 @@ class _RetrievalState:
     s2_calls: list[dict] = field(default_factory=list)
     status: dict[str, str] = field(default_factory=lambda: dict.fromkeys(_empty_provider_telemetry(), "PENDING"))
     s2_rate_limited: int = 0
+    arxiv_rate_limited: int = 0
+    oa_rate_limited: int = 0
     telemetry: dict[str, dict[str, Any]] = field(default_factory=_empty_provider_telemetry)
 
 
@@ -366,6 +370,26 @@ def _record_provider_rate_limit(provider: str, retry_after_sec: Optional[float] 
         state.status[provider] = "RATE_LIMITED"
         if provider == "Semantic Scholar":
             state.s2_rate_limited += 1
+        elif provider == "arXiv":
+            global _arxiv_cooldown_until
+            state.arxiv_rate_limited += 1
+            if retry_after_sec is None:
+                cooldown = 15.0
+            elif float(retry_after_sec) < 1.0:
+                cooldown = max(0.0, float(retry_after_sec))
+            else:
+                cooldown = min(max(float(retry_after_sec), 5.0), 120.0)
+            _arxiv_cooldown_until = max(_arxiv_cooldown_until, time.monotonic() + cooldown)
+        elif provider == "OpenAlex":
+            global _oa_cooldown_until
+            state.oa_rate_limited += 1
+            if retry_after_sec is None:
+                cooldown = 60.0
+            elif float(retry_after_sec) < 1.0:
+                cooldown = max(0.0, float(retry_after_sec))
+            else:
+                cooldown = min(float(retry_after_sec), 300.0)
+            _oa_cooldown_until = max(_oa_cooldown_until, time.monotonic() + cooldown)
 
 
 def _record_retrieval_error(err: str) -> None:
@@ -391,6 +415,22 @@ def _record_s2_rate_limited(retry_after_sec: Optional[float] = None) -> None:
 
 def get_s2_rate_limited_count() -> int:
     return _retrieval_state.get().s2_rate_limited
+
+
+def get_arxiv_rate_limited_count() -> int:
+    return _retrieval_state.get().arxiv_rate_limited
+
+
+def _is_arxiv_cooldown_active() -> bool:
+    return time.monotonic() < _arxiv_cooldown_until
+
+
+def get_oa_rate_limited_count() -> int:
+    return _retrieval_state.get().oa_rate_limited
+
+
+def _is_oa_cooldown_active() -> bool:
+    return time.monotonic() < _oa_cooldown_until
 
 
 def set_source_status(source: str, status: str) -> None:
@@ -437,13 +477,18 @@ def summarize_source_status(statuses: Optional[dict[str, str]] = None) -> str:
 
 
 def reset_retrieval_session() -> None:
+    global _arxiv_cooldown_until, _oa_cooldown_until
     with _retrieval_state_lock:
+        _arxiv_cooldown_until = 0.0
+        _oa_cooldown_until = 0.0
         state = _retrieval_state.get()
         empty = _RetrievalState()
         state.errors = empty.errors
         state.s2_calls = empty.s2_calls
         state.status = empty.status
         state.s2_rate_limited = empty.s2_rate_limited
+        state.arxiv_rate_limited = empty.arxiv_rate_limited
+        state.oa_rate_limited = empty.oa_rate_limited
         state.telemetry = empty.telemetry
 
 
@@ -526,19 +571,21 @@ def _format_arxiv_query_expr(phrase: str) -> str:
         words = [w for w in re.findall(r'[a-zA-Z0-9\-]+', cleaned) if len(w) > 1 and w.lower() not in _STOP_WORDS]
     if not words:
         return f'all:{cleaned}'
+    if len(words) == 1 and words[0].lower() in {"base", "big", "small", "large", "model", "models"}:
+        return ""
     if len(words) <= 2:
         return " AND ".join(f'all:{w}' for w in words)
     return " AND ".join(f'all:{w}' for w in words[:5])
 
 
 async def _throttle_arxiv():
-    """Ensure polite spacing (1.0s) between successive arXiv API requests."""
+    """Ensure polite spacing (>=1.25s) between successive arXiv API requests."""
     global _last_arxiv_call_time
     async with _get_arxiv_lock():
         now = time.time()
         elapsed = now - _last_arxiv_call_time
-        if elapsed < 0.25:
-            await asyncio.sleep(0.25 - elapsed)
+        if elapsed < 1.25:
+            await asyncio.sleep(1.25 - elapsed)
         _last_arxiv_call_time = time.time()
 
 
@@ -624,6 +671,10 @@ async def _fetch_arxiv_query(search_expr: str, max_results: int) -> list[Paper]:
     _record_provider_event("arXiv", "cache_misses")
     if offline_evaluation.get():
         return []
+    if get_arxiv_rate_limited_count() > 0 or _is_arxiv_cooldown_active():
+        _record_provider_rate_limit("arXiv", retry_after_sec=None)
+        stale = _get_cached_response("arxiv", search_expr, allow_stale=True)
+        return [Paper(**item) for item in stale] if stale is not None else []
     _record_provider_event("arXiv", "requests")
     await _throttle_arxiv()
 
@@ -637,7 +688,7 @@ async def _fetch_arxiv_query(search_expr: str, max_results: int) -> list[Paper]:
 
     headers = {"User-Agent": "ResearchLens/2.0 (mailto:researchlens.tool@gmail.com; academic research tool)"}
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=12.0, headers=headers, follow_redirects=True) as client:
             resp = await client.get(ARXIV_API, params=params)
             if resp.status_code == 200:
                 papers = _parse_arxiv_xml(resp.text)
@@ -646,17 +697,23 @@ async def _fetch_arxiv_query(search_expr: str, max_results: int) -> list[Paper]:
                 return papers
             else:
                 if resp.status_code == 429:
-                    wait_sec = _parse_retry_after(resp.headers.get("Retry-After"))
+                    wait_sec = _parse_retry_after(resp.headers.get("Retry-After"), default=15.0)
                     _record_provider_rate_limit("arXiv", retry_after_sec=wait_sec)
                     _record_retrieval_error("arXiv rate limit reached")
                 else:
                     _record_provider_event("arXiv", "errors")
                     _record_retrieval_error("arXiv service response error")
                 logger.warning("[arXiv] HTTP %d for query '%s'", resp.status_code, search_expr[:50])
+                stale = _get_cached_response("arxiv", search_expr, allow_stale=True)
+                if stale is not None:
+                    return [Paper(**item) for item in stale]
     except Exception as exc:
         _record_provider_event("arXiv", "errors")
         logger.warning("[arXiv] arXiv error querying '%s': %s", search_expr[:50], exc)
         _record_retrieval_error("arXiv service connection error")
+        stale = _get_cached_response("arxiv", search_expr, allow_stale=True)
+        if stale is not None:
+            return [Paper(**item) for item in stale]
 
     return []
 
@@ -1147,6 +1204,10 @@ async def _fetch_openalex_query(query: str, limit: int = 50) -> list[Paper]:
     _record_provider_event("OpenAlex", "cache_misses")
     if offline_evaluation.get():
         return []
+    if get_oa_rate_limited_count() > 0 or _is_oa_cooldown_active():
+        _record_provider_rate_limit("OpenAlex", retry_after_sec=None)
+        stale = _get_cached_response("openalex", clean_q, allow_stale=True)
+        return [Paper(**item) for item in stale] if stale is not None else []
     _record_provider_event("OpenAlex", "requests")
     filter_val = getattr(settings, "OPENALEX_FIELD_FILTER", "")
     params = {
@@ -1197,10 +1258,16 @@ async def _fetch_openalex_query(query: str, limit: int = 50) -> list[Paper]:
                     _record_provider_event("OpenAlex", "errors")
                     _record_retrieval_error("OpenAlex service error")
                 logger.warning("[OpenAlex] HTTP %d for query '%s'", resp.status_code, clean_q[:50])
+                stale = _get_cached_response("openalex", clean_q, allow_stale=True)
+                if stale is not None:
+                    return [Paper(**item) for item in stale]
     except Exception as exc:
         _record_provider_event("OpenAlex", "errors")
         logger.warning("[OpenAlex] error querying '%s': %s", clean_q[:50], exc)
         _record_retrieval_error("OpenAlex connection error")
+        stale = _get_cached_response("openalex", clean_q, allow_stale=True)
+        if stale is not None:
+            return [Paper(**item) for item in stale]
 
     return []
 
@@ -1236,7 +1303,7 @@ async def enrich_papers_with_openalex(papers: list[Paper]) -> list[Paper]:
             if key_url not in doi_filter_urls:
                 doi_filter_urls.append(key_url)
 
-    if not lookup_map:
+    if not lookup_map or get_oa_rate_limited_count() > 0 or _is_oa_cooldown_active():
         return papers
 
     email = getattr(settings, "OPENALEX_EMAIL", "researchlens.tool@gmail.com")
@@ -1257,6 +1324,9 @@ async def enrich_papers_with_openalex(papers: list[Paper]) -> list[Paper]:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(OPENALEX_API, params=params, headers=headers)
+                if resp.status_code == 429:
+                    _record_provider_rate_limit("OpenAlex", retry_after_sec=_parse_retry_after(resp.headers.get("Retry-After")))
+                    return papers
                 if resp.status_code == 200:
                     for w in resp.json().get("results", []):
                         c_count = w.get("cited_by_count") or 0
@@ -1310,6 +1380,9 @@ async def enrich_papers_with_openalex(papers: list[Paper]) -> list[Paper]:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(OPENALEX_API, params=params, headers=headers)
+                if resp.status_code == 429:
+                    _record_provider_rate_limit("OpenAlex", retry_after_sec=_parse_retry_after(resp.headers.get("Retry-After")))
+                    return papers
                 if resp.status_code == 200:
                     for w in resp.json().get("results", []):
                         c_count = w.get("cited_by_count") or 0
@@ -1375,16 +1448,20 @@ async def retrieve_candidate_papers(
                         query_exprs.append(query_expr)
             selected_exprs = query_exprs[:6]
             if selected_exprs:
-                arxiv_tasks = [_fetch_arxiv_query(expr, fetch_limit) for expr in selected_exprs]
-                arxiv_results = await asyncio.gather(*arxiv_tasks, return_exceptions=True)
-                for r in arxiv_results:
-                    if isinstance(r, list):
-                        arxiv_candidates.extend(r)
-                    elif isinstance(r, (asyncio.TimeoutError, httpx.TimeoutException)):
+                # Run sequentially to obey arXiv's per-connection rate limit and allow clean cache/cooldown handling
+                for expr in selected_exprs:
+                    try:
+                        r = await _fetch_arxiv_query(expr, fetch_limit)
+                        if isinstance(r, list):
+                            arxiv_candidates.extend(r)
+                    except (asyncio.TimeoutError, httpx.TimeoutException):
                         _record_provider_timeout("arXiv")
-                    elif isinstance(r, Exception):
+                    except Exception:
                         _record_provider_event("arXiv", "errors")
-            record_search_status("arXiv", arxiv_candidates, previous_errors)
+            if get_arxiv_rate_limited_count() > 0:
+                set_source_status("arXiv", "PARTIAL" if arxiv_candidates else "RATE_LIMITED")
+            else:
+                record_search_status("arXiv", arxiv_candidates, previous_errors)
         else:
             set_source_status("arXiv", "NOT_USED")
 
@@ -1402,17 +1479,25 @@ async def retrieve_candidate_papers(
                 if q not in openalex_queries:
                     openalex_queries.append(q)
 
-            openalex_tasks = [_fetch_openalex_query(oq, limit=35) for oq in openalex_queries[:6]]
-            if openalex_tasks:
-                openalex_results = await asyncio.gather(*openalex_tasks, return_exceptions=True)
-                for r in openalex_results:
-                    if isinstance(r, list):
-                        openalex_candidates.extend(r)
-                    elif isinstance(r, (asyncio.TimeoutError, httpx.TimeoutException)):
+            selected_oa_queries = openalex_queries[:6]
+            if selected_oa_queries:
+                # Probe first query sequentially so a 429 triggers cooldown/stale fallback before parallel calls
+                first_res = await _fetch_openalex_query(selected_oa_queries[0], limit=35)
+                if first_res:
+                    openalex_candidates.extend(first_res)
+                for oq in selected_oa_queries[1:]:
+                    try:
+                        res = await _fetch_openalex_query(oq, limit=35)
+                        if isinstance(res, list):
+                            openalex_candidates.extend(res)
+                    except (asyncio.TimeoutError, httpx.TimeoutException):
                         _record_provider_timeout("OpenAlex")
-                    elif isinstance(r, Exception):
+                    except Exception:
                         _record_provider_event("OpenAlex", "errors")
-            record_search_status("OpenAlex", openalex_candidates, previous_errors)
+            if get_oa_rate_limited_count() > 0:
+                set_source_status("OpenAlex", "RATE_LIMITED")
+            else:
+                record_search_status("OpenAlex", openalex_candidates, previous_errors)
         else:
             set_source_status("OpenAlex", "NOT_USED")
 

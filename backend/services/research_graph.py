@@ -60,7 +60,7 @@ from .evidence import (
     extract_and_verify_evidence_with_records,
 )
 _default_extract_and_verify_evidence = extract_and_verify_evidence
-from .query_planner import extract_requested_requirements, is_single_paper_lookup
+from .query_planner import extract_requested_requirements, is_single_paper_lookup, ranked_metrics
 from .ranker import build_retrieval_trace
 from .local_llm_service import _call_llm, synthesize_report
 from .report_validator import audit_final_report, freeze_audited_report, repair_final_report
@@ -716,6 +716,44 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
             if obj_anchor is not None:
                 obj_anchor.is_anchor = True
 
+    # Guard against extracting completely off-topic papers (e.g. 'all:base' topology/cancer papers with 0.01 relevance)
+    if ranked_papers:
+        def _has_offtopic_tag(p: Paper) -> bool:
+            rs = getattr(p, "relevance_reasons", None) or []
+            return any(r.startswith("off_topic_domain_mismatch") or "zero_topic_overlap_penalty" in r for r in rs)
+
+        ranked_papers = [
+            p for p in ranked_papers
+            if not (any(r.startswith("off_topic_domain_mismatch") for r in (getattr(p, "relevance_reasons", None) or [])) and getattr(p, "id", None) != (anchor_paper.id if anchor_paper else None))
+        ]
+        if ranked_papers and all(_has_offtopic_tag(p) and float(getattr(p, "relevance_score", 0.0) or 0.0) < 0.08 for p in ranked_papers):
+            logger.warning("[LangGraph:RerankFetch] Dropping all %d off-topic low-relevance candidate(s).", len(ranked_papers))
+            ranked_papers = []
+        elif ranked_papers and expected_titles and anchor_paper is None and is_single_paper_lookup(question):
+            def _matches_expected_title(p: Paper) -> bool:
+                p_norm = normalize_paper_title(p.title)
+                for et in expected_titles:
+                    et_norm = normalize_paper_title(et)
+                    if not et_norm:
+                        continue
+                    if p_norm == et_norm or (len(et_norm) >= 10 and (et_norm in p_norm or p_norm in et_norm)):
+                        return True
+                    et_toks = [w for w in et_norm.split() if len(w) > 3]
+                    if len(et_toks) >= 2 and sum(1 for w in et_toks if w in p_norm.split()) >= min(2, len(et_toks)):
+                        return True
+                return False
+
+            max_rel = max(float(getattr(p, "relevance_score", 0.0) or 0.0) for p in ranked_papers)
+            if not any(_matches_expected_title(p) for p in ranked_papers) and max_rel < 0.25:
+                logger.warning(
+                    "[LangGraph:RerankFetch] Single-paper lookup failed to retrieve any candidate matching expected title(s) %s (max_rel=%.3f); withholding off-topic extraction.",
+                    expected_titles, max_rel,
+                )
+                ranked_papers = []
+
+    if not ranked_papers:
+        anchor_by_objective = {oid: None for oid in anchor_by_objective}
+
     # PDF Full-text extraction with telemetry
     logger.info("[LangGraph:RerankFetch] Extracting PDF passages for top %d papers...", len(ranked_papers))
     if extract_papers_batch is not _default_extract_papers_batch:
@@ -1032,9 +1070,10 @@ async def rewrite_query_node(state: ResearchState) -> Dict[str, Any]:
             label = obj.get("label", "")
             for dimension in gaps.get(obj["objective_id"], []):
                 focus = DIMENSION_LABELS.get(dimension, dimension.replace("_", " "))
-                targeted.append(f"{label} {focus}")
                 if obj.get("title_guesses"):
+                    targeted.append(obj["title_guesses"][0])
                     targeted.append(f"{obj['title_guesses'][0].split(':')[0]} {focus} evaluation")
+                targeted.append(f"{label} {focus}")
             targeted_by_objective.append(targeted)
         requested = {" ".join(q.casefold().split()) for q in previously_requested}
         new_sub_queries = []
@@ -1660,6 +1699,23 @@ def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite
 
     if has_enough_global and not missing_objs:
         return "write_report"
+    question = state.get("question", "")
+    ranked = ranked_metrics(question)
+    if (
+        has_enough_global and ranked and is_single_paper_lookup(question)
+        and re.search(r"\bwhether\b[^?]*\breports?\b[^?]*\blatency\b", question, re.I)
+    ):
+        table_objectives: dict[tuple[str, str], set[str]] = {}
+        for evidence in state.get("evidence_records") or []:
+            if (
+                evidence.table_id and evidence.source_type == "full_text" and evidence.verdict == "verified"
+                and ranked & ranked_metrics(evidence.metric_name or "")
+            ):
+                table_objectives.setdefault((evidence.paper_id, evidence.table_id), set()).add(evidence.objective_id)
+        expected = {obj["objective_id"] if isinstance(obj, dict) else obj.objective_id for obj in objectives}
+        if expected and any(expected <= covered for covered in table_objectives.values()):
+            # This question is bounded to one study. More papers cannot establish what it reports.
+            return "write_report"
     budget = state.get("run_budget") or {}
     mono_start = budget.get("monotonic_started")
     if mono_start is not None and time.monotonic() - float(mono_start) >= settings.RUN_BUDGET_SECONDS:
@@ -1764,13 +1820,17 @@ def _build_missing_requirement_traces_and_stop_reasons(
                     re.search(r"\b(?:runtime|latency|inference\s+time|\d+(?:\.\d+)?\s*(?:ms|s))\b", ev_blob)
                     and not re.search(r"\b(?:does\s+not\s+report|no\s+per-method\s+runtime)\b", ev_blob)
                     and (not meth or meth in ev_blob)
+                    and (not ranked_metrics(question) or re.search(
+                        r"\b\d+(?:\.\d+)?\s*(?:ms|s|milliseconds?|seconds?)\b", ev_blob
+                    ))
                 ):
                     matched_ev_ids.append(ev.claim_id)
             else:
                 meth_ok = (not meth) or (meth in ev_blob)
                 ds_ok = (not ds) or (ds in ev_blob)
                 met_toks = [t for t in re.findall(r"[a-z0-9]+", met) if len(t) >= 2]
-                met_ok = (
+                requested_ranked_metrics = ranked_metrics(met)
+                met_ok = bool(requested_ranked_metrics & ranked_metrics(ev_blob)) and bool(ev.value) if requested_ranked_metrics else (
                     (not met_toks)
                     or met in ("reported finding", "reported metrics")
                     or any(t in ev_blob for t in met_toks)
@@ -1859,8 +1919,17 @@ def _build_missing_requirement_traces_and_stop_reasons(
             ))
             continue
 
-        prov_fail = next((t for t in trace_objs if t.first_lost_stage in ("provider_timeout", "provider_rate_limit", "provider_fetch")), None)
-        cutoff_fail = next((t for t in trace_objs if t.first_lost_stage == "ranking_cutoff"), None)
+        acquired_ranked_table = kind == "runtime" and is_single_paper_lookup(question) and any(
+            ev.table_id and ev.source_type == "full_text" and ev.verdict == "verified"
+            and ranked_metrics(question) & ranked_metrics(ev.metric_name or "")
+            for ev in evidence_records
+        )
+        prov_fail = None if acquired_ranked_table else next(
+            (t for t in trace_objs if t.first_lost_stage in ("provider_timeout", "provider_rate_limit", "provider_fetch")), None
+        )
+        cutoff_fail = None if acquired_ranked_table else next(
+            (t for t in trace_objs if t.first_lost_stage == "ranking_cutoff"), None
+        )
         if prov_fail is not None:
             traces.append(MissingRequirementTrace(
                 requirement_id=req_id,
