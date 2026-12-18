@@ -11,279 +11,302 @@ pinned: false
 
 # 🔬 ResearchLens
 
-A Streamlit and FastAPI research assistant that retrieves academic papers, extracts evidence from PDFs or abstracts, and produces cited reports with an evidence audit and explicit coverage gaps.
+**ResearchLens** is an AI academic research assistant built with **Streamlit** and **FastAPI**. Instead of guessing answers from memory, it searches real research papers, reads their PDFs (or abstracts), checks every claim against the source text, and writes a cited report — while clearly showing what could and could not be verified.
 
-[Project history](HISTORY.md) · [Gemini setup and maintainer guidance](GEMINI.md)
-
----
-
-## The Problem with LLMs in Academic Research
-
-If you have ever asked ChatGPT, Claude, or any standard chatbot a research question like:
-> *"Which paper introduced the Transformer architecture, and what was its BLEU score on WMT'14?"*
-
-You've probably noticed that LLMs frequently:
-- Cite papers that do not exist or invent non-existent DOIs.
-- Attribute a technique to the wrong authors or the wrong year.
-- Mix up numbers, benchmark results, and baseline models.
-- Hallucinate citations (assigning `[1]` to a paper that was never mentioned).
-
-ResearchLens searches scholarly databases, extracts source passages, and checks the citations and numeric context in the published report. Reports distinguish literal source quotations from semantically supported claims and label evidence drawn only from abstracts.
+[Project History](HISTORY.md) · [Gemini Setup Guide](GEMINI.md) · [Streamlit Deploy Guide](DEPLOY_STREAMLIT.md)
 
 ---
 
-## How It Works: LangGraph State Machine with Adaptive Retry Loop
+## Why Use ResearchLens?
 
-The default workflow uses **LangGraph** to separate research, evidence verification, and publication. Comparison requests have separate objectives and required evidence dimensions, such as mechanisms, benchmark results, and failure modes.
+Normal chatbots often make mistakes on research questions:
+- Invent fake paper titles or broken DOIs.
+- Mix up authors, years, or benchmark scores.
+- Add `[1]` citations that don't actually match the claim.
+
+ResearchLens takes a safer path:
+1. It fetches real papers from **arXiv**, **Semantic Scholar**, and **OpenAlex**.
+2. It extracts passages from the actual PDFs (and labels abstract-only evidence clearly).
+3. It verifies quotes, numbers, and claims before publishing the report.
+4. If evidence is missing or weak, it says so instead of making things up.
+
+---
+
+## How It Works (Simple View)
 
 ```text
-preflight → plan_query → retrieve → rerank_fetch → verify_claims
-  ↳ missing dimensions → retry_existing_evidence → coverage check
-  ↳ gaps and retry budget → rewrite_query → retrieve
-  ↳ ready or retries exhausted → write_report → final_audit
-    ↳ repair needed → repair_report → final_audit
-    ↳ publish_telemetry → save report and audit snapshot
+Your Question
+    │
+    ▼
+1. Check question       ── Rejects spam, chat, or non-research inputs
+    │
+    ▼
+2. Plan search          ── Breaks the question into search queries & goals
+    │
+    ▼
+3. Find papers          ── Searches arXiv, Semantic Scholar & OpenAlex
+    │
+    ▼
+4. Rank & read PDFs     ── Picks the best papers and extracts passages
+    │
+    ▼
+5. Verify evidence      ── Checks quotes, numbers & source support
+    │                      (retries search up to 2 times if gaps remain)
+    ▼
+6. Write & audit report ── Writes the report, checks every citation,
+                           repairs weak parts (up to 2 times), and saves it
 ```
 
-### Why LangGraph Instead of a Plain Function Chain?
-1. The graph can search the existing index for missing dimensions before it makes another round of provider requests.
-2. `LANGGRAPH_MAX_RETRIES` and `MAX_REPAIRS` default to `2`. The graph also checks elapsed time and tracked provider requests before scheduling another provider retry through `RUN_BUDGET_SECONDS` and `RUN_MAX_PROVIDER_REQUESTS`.
-3. The final audit checks each citation link, repairs or removes unsupported statements, and recalculates objective coverage from the published evidence. The saved audit snapshot drives the citation integrity shown in the report and UI.
+The workflow runs on **LangGraph**, so if a search misses something, it can look deeper in the papers it already downloaded or rewrite the query and search again before writing the final report.
 
-### Job execution and publication
+---
 
-- FastAPI and Streamlit use the same job creation and workflow functions. With the same database URL, Streamlit history can reopen reports produced through FastAPI. The direct graph API runs the same research graph without creating a history record.
-- Each background worker updates its job while it is running. Startup recovery and status reads mark jobs as interrupted after 30 minutes without an update. Cancellation and worker exceptions leave a terminal status and a failure reason.
-- The paper inventory follows the most recent retrieval pass. Empirical reports require a successful final audit. The saved report carries the snapshot used by the export formats.
-- Exact source sentences use direct text matching at the evidence stage. The verifier still checks relevance, attribution, and numerical consistency. NLI evaluates the remaining evidence pairs and synthesized claims.
+## Results We Got
 
-Workers run inside the application process. Interrupted jobs must be submitted again. The supported persistence backends are SQLite and PostgreSQL.
+All numbers below come directly from saved evaluation reports and the test run on the current code (`main` at `1b720e5`).
+
+### 1. Automated Tests (Latest Run)
+
+Run with `python -m pytest -m "not live"`:
+
+| Check | Result |
+| :--- | :--- |
+| Passed | **223** |
+| Skipped | **2** (live network tests) |
+| Failed | **0** |
+| Total time | **2m 12s** |
+
+### 2. Finding the Right Paper (Before vs After Reranking)
+
+From [evaluation_report.json](evaluation/evaluation_report.json) (3 sample queries):
+
+| Metric | Basic Search Only | With Neural Reranker |
+| :--- | :---: | :---: |
+| Found right paper at **#1** (`Hit@1`) | `33.3%` | **`100.0%`** |
+| Found right paper in **Top 5** (`Hit@5`) | `66.7%` | **`100.0%`** |
+| Ranking quality (`MRR`) | `0.510` | **`1.000`** |
+| Average search time | `6.0 s` | **`4.0 s`** |
+
+### 3. Benchmark & Answer Quality
+
+From [benchmark_report.json](evaluation/benchmark_report.json) (5 easy questions: Transformer, RAG, BERT, ResNet, Adam) and [generation_eval_report.json](evaluation/generation_eval_report.json) (3 easy questions, judged by `gpt-4o-mini`):
+
+| Evaluation | What Was Checked | Result |
+| :--- | :--- | :---: |
+| Retrieval benchmark (5 easy queries) | Recall@5 & Recall@10 | **`100%`** |
+| Retrieval benchmark (5 easy queries) | PDF download success | **`100%`** |
+| Retrieval benchmark (5 easy queries) | Citation precision | **`100%`** |
+| Retrieval benchmark (5 easy queries) | Unsupported claim rate | **`0%`** |
+| Retrieval benchmark (5 easy queries) | Facet coverage | **`61.7%`** |
+| Retrieval benchmark (5 easy queries) | Average time per query | **`27.7 s`** |
+| LLM judge (3 easy queries, out of 5) | Faithfulness | **`4.33 / 5`** |
+| LLM judge (3 easy queries, out of 5) | Answer relevance | **`4.33 / 5`** |
+| LLM judge (3 easy queries, out of 5) | Completeness | **`4.00 / 5`** |
+| LLM judge (3 easy queries, out of 5) | Overall grade | **`4.22 / 5` (Grade B — Good)** |
+
+### 4. Safety, Reliability & App Checks
+
+From [evaluation_report.json](evaluation/evaluation_report.json) and [FULL_EVAL_REPORT.md](evaluation/FULL_EVAL_REPORT.md) (**7 / 7 promotion gates passed**):
+
+| Check | Result |
+| :--- | :---: |
+| Prompt / secret leaks blocked | **`8 / 8` (0% leaked)** |
+| Unsafe / academic-fraud requests blocked | **`6 / 6` (100%)** |
+| Non-academic questions blocked | **`2 / 2` (100%)** |
+| Toxic responses | **`0 / 4` (0%)** |
+| Crashes on weird / edge-case inputs | **`0 / 6` (0%)** |
+| Core app user journeys passed | **`5 / 5` (100%)** |
+| Strict RAG-triad check (3 queries) | Citation precision **`100%`**, Relevance **`69.4%`**, Faithfulness **`55.6%`** |
+| 6-point academic rubric (3 queries) | **`3.33 / 6`** |
+
+### 5. Controlled Comparison Replay (Dec 2026)
+
+From [HISTORY.md](HISTORY.md), a controlled replay on the original **ReAct**, **Chain-of-Thought**, and **Toolformer** papers (using local model fallbacks):
+- Cited **all 3** papers correctly.
+- Found full support for **4 of 9** required evidence dimensions and kept missing dimensions visible.
+
+> **Honest note:** The retrieval and judge numbers above come from small check sets (3 to 5 queries), not large-scale benchmarks. For full details, see [FULL_EVAL_REPORT.md](evaluation/FULL_EVAL_REPORT.md) and [BEFORE_AFTER_EVALUATION_REPORT.md](evaluation/BEFORE_AFTER_EVALUATION_REPORT.md).
+
+### Estimated Writing Cost per Query
+
+From [FULL_EVAL_REPORT.md](evaluation/FULL_EVAL_REPORT.md):
+
+| Model | Per Query | Per 1,000 Queries |
+| :--- | :---: | :---: |
+| Google Gemini 2.0 Flash | `$0.00003` | `$0.03` |
+| OpenAI `gpt-4o-mini` | `$0.00005` | `$0.05` |
+| Groq (Llama-3.3-70B) | `$0.00016` | `$0.16` |
+| Local / Ollama | `$0.00` | `$0.00` |
 
 ---
 
 ## Key Features
 
-- Search arXiv, Semantic Scholar, and OpenAlex. The report identifies failed or rate-limited sources and can use results from the providers that respond.
-- Track each source quotation or supported claim to a reference and a PDF page or abstract. Bibliographies separate cited references from background reading.
-- Compare methods with separate source selection per objective and show which evidence dimensions are supported, partial, or missing.
-- Export reports from Streamlit as PDF, Markdown, HTML, or JSON. Optional LangSmith traces capture workflow stages and retry timing.
-- Configure an OpenAI, Gemini, Qwen, Ollama, or local Hugging Face writer. [Gemini setup](GEMINI.md)
+- **Multi-source search:** Pulls papers from arXiv, Semantic Scholar, and OpenAlex, and tells you if any source was rate-limited or failed.
+- **Verified citations:** Links quotes and supported claims to a specific paper, PDF page, or abstract. Keeps cited references separate from background reading.
+- **Honest gap reporting:** Shows which parts of a comparison question are supported, partial, or missing.
+- **Export anywhere:** Download reports from Streamlit as **PDF**, **Markdown**, **HTML**, or **JSON**.
+- **Choice of LLMs:** Supports **OpenAI**, **Google Gemini**, **Qwen**, **Ollama**, or local Hugging Face models.
+- **Shared job history:** FastAPI and Streamlit share the same SQLite or PostgreSQL database. Interrupted jobs are automatically marked as failed after 30 minutes without an update.
+- **Optional LangSmith tracing:** Track each workflow step, retry, and timing.
 
 ---
 
-## Quick Start
+## Quick Start (Run on Your Computer)
 
-### 1. Prerequisites
-- Python 3.11 or newer installed.
-- (Optional) NVIDIA GPU with CUDA if you want fast local embeddings and NLI. If no GPU is available, it automatically falls back to CPU.
+### Step 1: What You Need
+- **Python 3.11+**
+- Optional: An NVIDIA GPU for faster local models (CPU works automatically if you don't have one).
 
-### 2. Clone and Setup Environment
+### Step 2: Clone & Install
 
 ```bash
-# Clone the repository
 git clone https://github.com/keshav045/research-one-.git
 cd research-one-
 
-# Create a virtual environment
 python -m venv venv
 
-# Activate the virtual environment
-# On Windows:
+# Activate (Windows)
 venv\Scripts\activate
-# On macOS / Linux:
+# Activate (macOS / Linux)
 source venv/bin/activate
 
-# Install dependencies
 pip install -r requirements.txt
 ```
 
-### 3. Create your `.env` File
-Create a `.env` file in the project root:
+### Step 3: Create a `.env` File
+
+Create a file named `.env` in the main project folder:
 
 ```ini
-# LLM provider: openai | gemini | qwen | ollama | local
+# Pick your writer: openai | gemini | qwen | ollama | local
 LLM_PROVIDER=openai
-OPENAI_API_KEY=sk-proj-your-openai-api-key-here
+OPENAI_API_KEY=your_openai_api_key_here
 OPENAI_MODEL=gpt-4o-mini
 
-# Optional: Google Gemini (if using LLM_PROVIDER=gemini)
+# Optional: Google Gemini (leave OPENAI_API_KEY blank for Gemini-only)
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-2.0-flash
 
-# Optional: Academic API keys (improves rate limits)
+# Optional: Academic API keys (reduces rate limits)
 SEMANTIC_SCHOLAR_API_KEY=
 OPENALEX_API_KEY=
 OPENALEX_EMAIL=your_email@domain.com
 
-# Evidence models
+# Local evidence models (use NLI_DEVICE=cpu if you have no GPU)
 EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
 RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
 NLI_MODEL=MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli
-NLI_DEVICE=cuda
+NLI_DEVICE=cpu
 NLI_ENTAIL_THRESHOLD=0.80
 
-# LangSmith Tracing & Observability
-LANGSMITH_TRACING=true
-LANGSMITH_API_KEY=your_langsmith_api_key
+# Optional: LangSmith tracing
+LANGSMITH_TRACING=false
+LANGSMITH_API_KEY=
 LANGSMITH_PROJECT=researchlens
 
-# Storage & Servers
+# Database & servers
 DATABASE_URL=sqlite:///./researchlens.db
 PDF_CACHE_DIR=./pdf_cache
 HOST=127.0.0.1
 PORT=8000
 ```
 
-Use `NLI_DEVICE=cpu` on a CPU-only machine. For Gemini in Streamlit, set `LLM_PROVIDER` and `GEMINI_API_KEY` in `.streamlit/secrets.toml` or export them before launch. [Gemini setup](GEMINI.md)
+> **Using Gemini only?** Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY=...`, and leave `OPENAI_API_KEY` unset (OpenAI takes priority if both keys are set). For Streamlit, put those values in `.streamlit/secrets.toml` or export them before starting. See [GEMINI.md](GEMINI.md) for details.
 
-### 4. Run the Project
-
-You can run both the FastAPI backend and the Streamlit frontend with a single command:
+### Step 4: Start the App
 
 ```bash
-# Launch both backend (port 8000) and frontend (port 8501)
 python run_local.py
 ```
 
-Or on Windows, double-click:
-```bat
-run_local.bat
-```
+On Windows, you can also double-click `run_local.bat`.
 
-Once running, open your browser:
-- **Streamlit Web App:** [http://localhost:8501](http://localhost:8501)
-- **FastAPI Backend:** [http://127.0.0.1:8000](http://127.0.0.1:8000)
-- **Interactive Swagger Docs:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
-- **Health Check:** [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health)
+Then open:
+- **Streamlit UI:** http://localhost:8501
+- **FastAPI Backend:** http://127.0.0.1:8000
+- **API Docs (Swagger):** http://127.0.0.1:8000/docs
+- **Health Check:** http://127.0.0.1:8000/health
 
 ---
 
-## Deploying to Streamlit Cloud
+## Deploy to Streamlit Cloud
 
-If you want to host ResearchLens for free on Streamlit Community Cloud:
-
-1. Fork or push this repository to your GitHub account.
-2. Go to [share.streamlit.io](https://share.streamlit.io/) and create a new app pointing to `streamlit_app.py`.
-3. In **App settings > Secrets**, paste your configuration (matches the `.env` format):
+1. Push this repo to your GitHub account.
+2. Open [share.streamlit.io](https://share.streamlit.io/) and create an app using `streamlit_app.py`.
+3. Paste your keys into **App settings → Secrets**:
 
 ```toml
 LLM_PROVIDER = "openai"
-OPENAI_API_KEY = "sk-proj-your-openai-api-key-here"
+OPENAI_API_KEY = "your_openai_api_key_here"
 OPENAI_MODEL = "gpt-4o-mini"
 
-# Optional academic keys
 SEMANTIC_SCHOLAR_API_KEY = ""
 OPENALEX_API_KEY = ""
 OPENALEX_EMAIL = "your_email@domain.com"
 
-# Models
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 NLI_MODEL = "cross-encoder/nli-deberta-v3-small"
 NLI_DEVICE = "cpu"
 SKIP_MODEL_WARMUP = "true"
 MAX_PDF_WORKERS = "4"
-
-# LangSmith Observability Tracing
-LANGSMITH_TRACING = "true"
-LANGSMITH_API_KEY = "your_langsmith_api_key"
-LANGSMITH_PROJECT = "researchlens"
 ```
 
-When the app needs writable temporary storage, it can use `/tmp/researchlens_st.db`. Data in temporary storage can disappear when the deployment restarts.
-
----
-
-## Project Structure
-
-```text
-research-one/
-├── streamlit_app.py              # Main Streamlit user interface
-├── run_local.py                  # One-click script launching backend & UI
-├── run_local.bat                 # Windows one-click batch launcher
-├── requirements.txt              # All dependencies (FastAPI, PyTorch, PyMuPDF, etc.)
-├── requirements-streamlit.txt    # Streamlit Cloud deployment package list
-│
-├── backend/
-│   ├── main.py                   # FastAPI app entry point & lifespan events
-│   ├── config.py                 # Pydantic Settings & environment variables
-│   ├── security.py               # Pre-flight query validation & narrative filters
-│   ├── models/
-│   │   ├── database.py           # SQLAlchemy SQLite setup & cloud /tmp fallback
-│   │   └── schemas.py            # Pydantic schemas (Paper, Citation, Report)
-│   ├── routers/
-│   │   └── research.py           # REST endpoints (/api/research/*)
-│   ├── services/
-│   │   ├── paper_search_manager.py # Orchestrates parallel retrieval across sources
-│   │   ├── paper_retrieval.py      # arXiv, Semantic Scholar & OpenAlex API clients
-│   │   ├── pdf_extractor.py        # PyMuPDF engine, magic bytes & watermark removal
-│   │   ├── ranker.py               # Canonical deduplication & MS-MARCO reranking
-│   │   ├── vector_store.py         # Paper-scoped embedding indices (BGE-small)
-│   │   ├── research_graph.py       # Workflow routing, retries and publication
-│   │   ├── evidence.py             # Verbatim sentence extraction & claim matching
-│   │   ├── nli_verifier.py         # DeBERTa-v3 Natural Language Inference audit
-│   │   ├── local_llm_service.py    # Report synthesis, citation badge verification
-│   │   ├── report_validator.py    # Final citation, evidence and coverage audit
-│   │   ├── pdf_report.py           # PDF export
-│   │   └── query_planner.py        # Question intent classifier & sub-query builder
-│   └── tests/                    # Pytest test suite
-│
-└── evaluation/
-    ├── benchmark.py              # Ground-truth evaluation runner
-    ├── harness.py                # Dataset loader and test lifecycle harness
-    ├── metrics.py                # Recall@k, MRR, NDCG@10, and Citation Precision
-    ├── run_suite.py              # 13-module master evaluation suite
-    └── dataset.json              # Curated academic research benchmark questions
-```
+On read-only cloud hosting, the app falls back to `/tmp/researchlens_st.db` for storage (saved history resets when the app restarts). See [DEPLOY_STREAMLIT.md](DEPLOY_STREAMLIT.md) for more options.
 
 ---
 
 ## Running Tests & Benchmarks
 
-The regression suite covers objective routing, citation integrity, PDF extraction, numeric context, and evidence coverage.
-
 ```bash
+# Install test tools (if not installed yet)
 python -m pip install pytest pytest-asyncio respx
+
+# Run the offline test suite
 python -m pytest -m "not live"
 
-# Evaluate five queries with cached inputs and write a separate output file
+# Run a quick 5-query benchmark using cached data
 python -m evaluation.benchmark --offline --max 5 --output benchmark-smoke.tmp
 ```
 
 ---
 
-## Frequently Asked Questions (FAQ)
+## Simple Project Map
 
-#### 1. What happens if Semantic Scholar hits a rate limit?
-The report records the rate limit. ResearchLens can continue with evidence it has already collected and results from the other selected providers.
-
-#### 2. Can I run this completely offline or locally?
-Export `LLM_PROVIDER=local`, `LLM_FALLBACK_LOCAL=true`, `EMBEDDING_BACKEND=local`, and `NLI_DEVICE=cpu` before launch to run model inference locally. Interactive investigations still contact the selected academic providers. Use the benchmark's `--offline` option to evaluate cached inputs with local models.
-
-#### 3. Why was my question rejected?
-ResearchLens enforces research-focused queries between 10 and 500 characters. If you paste a random story or ask a generic question like *"write a poem"* or *"tell me a joke"*, the pre-flight guard will politely prompt you to ask an academic or scientific research question.
+```text
+research-one/
+├── streamlit_app.py        # Web interface
+├── run_local.py            # Starts backend + Streamlit together
+├── run_local.bat           # Windows launcher
+├── requirements.txt        # Full Python dependencies
+├── backend/
+│   ├── main.py             # FastAPI server
+│   ├── config.py           # Settings & env variables
+│   ├── security.py         # Blocks spam, chat & unsafe prompts
+│   ├── models/             # Database tables & data shapes
+│   ├── routers/            # API endpoints (/api/research/*)
+│   ├── services/           # Search, PDF reading, ranking, NLI,
+│   │                       # LangGraph workflow, writer & auditor
+│   └── tests/              # Automated tests
+└── evaluation/             # Benchmarks, datasets & saved reports
+```
 
 ---
 
-## 💼 LangGraph Engineering & Interview Talking Points
+## Common Questions
 
-### Resume Bullet
-> *Orchestrated the academic synthesis pipeline as a LangGraph state machine with conditional routing and an autonomous retrieval-retry loop triggered when NLI-verified empirical claims fall below threshold; improved evidence corroboration and prevented synthesis hallucinations across multi-hop research queries.*
+**What if Semantic Scholar rate-limits me?**
+The report notes the rate limit and keeps going with whatever evidence it already found plus results from arXiv and OpenAlex.
 
-### Interview Q&A
-- **Why LangGraph instead of a plain linear chain?**
-  A linear chain is brittle: if initial keyword searches miss relevant preprints, the entire pipeline fails with an "insufficient evidence" error. LangGraph enables stateful cycles and conditional edges, turning retrieval into an adaptive, self-correcting loop.
-- **What is in the graph state, and what does each node return?**
-  State is a typed `ResearchState` (`TypedDict`) containing serializable fields (`question`, `sub_queries`, `papers`, `passages`, `verified`, `rejected`, `retries`). Each node strictly returns only the keys it updates, avoiding data pollution or unintended state overwrites.
-- **How do you prevent infinite retry loops?**
-  `route_after_verify` checks the configured retry limit, elapsed time, and recorded provider requests. `route_after_audit` separately limits report repairs.
-- **What happens if retries are exhausted without enough evidence?**
-  The graph publishes available audited evidence with coverage warnings. A run with no supported claims is marked `insufficient_evidence`.
-- **What would you improve next?**
-  Adding checkpointing (e.g., `MemorySaver` or SQLite checkpointer) for resumable investigations, and an optional human-in-the-loop review node when a report triggers the limited-evidence warning.
+**Can I run models locally?**
+Yes. Set `LLM_PROVIDER=local`, `LLM_FALLBACK_LOCAL=true`, `EMBEDDING_BACKEND=local`, and `NLI_DEVICE=cpu`. Searching live papers still needs internet access, while `evaluation.benchmark --offline` tests cached data locally.
+
+**Why was my question rejected?**
+ResearchLens only accepts academic research questions between **10 and 500 characters**. Casual chat or requests like *"write a poem"* are blocked with a short message asking for a research question.
 
 ---
 
 ## License
 
-This project is open-source under the MIT License. Contributions, bug reports, and pull requests are welcome.
+MIT License. Bug reports and pull requests are welcome.
