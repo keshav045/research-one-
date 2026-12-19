@@ -1030,13 +1030,8 @@ with tab_research:
 
             status_text, status_cls = _status_badge_info(investigation.status)
             conf_text, conf_cls = _conf_badge_info(investigation.research_confidence)
-            pub_status_ui, pub_path_ui, stop_reasons_ui = _resolve_publication_meta(investigation)
 
             st.markdown(f"### Investigation: *{investigation.question}*")
-            st.caption(
-                f"**Publication Status:** `{pub_status_ui.upper()}` (`{pub_path_ui}`) · "
-                f"**Stop Reason(s):** `{', '.join(stop_reasons_ui) if stop_reasons_ui else 'none recorded'}`"
-            )
 
             # Metrics Row
             m1, m2, m3, m4, m5 = st.columns(5)
@@ -1065,42 +1060,6 @@ with tab_research:
                     f'<div class="metric-card"><div class="metric-label">Papers / Passages</div><div class="metric-value">{investigation.papersAnalyzed} <span style="font-size:0.95rem;color:#94A3B8;font-weight:400;margin-left:4px;">/ {investigation.passages_total}</span></div></div>',
                     unsafe_allow_html=True,
                 )
-
-            # Secondary Coverage & Depth Indicators (Phase C)
-            sub_metrics = []
-            ev_papers_val = getattr(investigation, "evidence_bearing_papers", None)
-            rel_val = getattr(investigation, "relevant_papers", None)
-            depth_val = getattr(investigation, "research_depth", None)
-            cov_val = getattr(investigation, "evidence_coverage", None)
-            conc_cov = getattr(investigation, "concept_coverage", {}) or {}
-
-            if ev_papers_val is not None:
-                sub_metrics.append(f"**Evidence-Bearing Papers:** {ev_papers_val}")
-            if rel_val is not None:
-                sub_metrics.append(f"**Relevant Papers Screened:** {rel_val}")
-            if conc_cov:
-                found_conc = sum(1 for v in conc_cov.values() if v == "VERIFIED")
-                sub_metrics.append(f"**Concept Coverage:** {found_conc}/{len(conc_cov)}")
-            if depth_val is not None:
-                sub_metrics.append(f"**Research Depth:** {depth_val}%")
-            if cov_val is not None:
-                sub_metrics.append(f"**Evidence Coverage:** {cov_val}% (of candidate assertions)")
-            if sub_metrics:
-                st.caption(" · ".join(sub_metrics))
-
-            # Warning / Failure notice if applicable
-            if investigation.failure_reason:
-                st.warning(f"**Investigation Finding / Reason:** {investigation.failure_reason}")
-
-            # Network / Provider warning notices
-            retrieval_errs = investigation.debug.get("retrieval_errors") if investigation.debug else []
-            llm_warns = investigation.debug.get("llm_warnings") if investigation.debug else []
-            rep_warns = getattr(investigation.report, "retrieval_warnings", []) if investigation.report else []
-            combined_warns = list(dict.fromkeys([*(llm_warns or []), *(rep_warns or [])]))
-            if combined_warns:
-                st.warning(f"**Provider / Synthesis Warning:** {'; '.join(combined_warns)}")
-            if retrieval_errs:
-                st.info(f"**Scholarly API Note:** {'; '.join(retrieval_errs)}")
 
             # ── Detailed Result Tabs ──────────────────────────────────────────
             res_tab_report, res_tab_audit, res_tab_papers, res_tab_diag = st.tabs([
