@@ -429,6 +429,8 @@ def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
 
 def _format_clause_label(clause: str) -> str:
     """Format a human-readable label preserving acronyms/mixed-case identifiers like ReAct or CoT."""
+    # Keep the paper title in the search query, separate from the subject heading.
+    clause = re.split(r"\s+(?:introduced|proposed|described)\s+in\s+", clause, maxsplit=1, flags=re.I)[0]
     if re.fullmatch(r"[\w-]+\s+\([^()]+\)", clause):
         return clause
     cleaned = _clean_phrase_to_title(clause)

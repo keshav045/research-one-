@@ -389,13 +389,13 @@ def _format_first_sentence(
         return f"Foundational anchor paper: Not identified for '{question}'."
     if label == "Uncertain":
         return sent
-    year = getattr(anchor_paper, "publicationYear", 2024) or 2024
+    year = f" in {anchor_paper.publicationYear}" if anchor_paper.publicationYear else ""
     authors_list = getattr(anchor_paper, "authors", []) or ["Unknown"]
     if len(authors_list) > 3:
         authors_str = ", ".join(authors_list[:3]) + " et al."
     else:
         authors_str = ", ".join(authors_list)
-    return f"{anchor_paper.title} was introduced by {authors_str} in {year}."
+    return f"{anchor_paper.title} was introduced by {authors_str}{year}."
 
 
 async def generate_plain_answer(
@@ -673,8 +673,11 @@ def build_limitations_from_stats(
         limits.append(f"The writer-stage evidence check removed {len(removed_sentences)} draft answer sentence(s).")
     from .paper_retrieval import get_source_status, summarize_source_status
     status = (debug_info or {}).get("source_status") or get_source_status()
-    if any(s in ("RATE_LIMITED", "ERROR", "PARTIAL") for s in status.values()):
+    if any(s in ("RATE_LIMITED", "ERROR", "PARTIAL", "TIMEOUT") for s in status.values()):
         limits.append(f"Academic source status: {summarize_source_status(status)}.")
+    timeouts = sum(r.get("error_code") == "pdf_timeout" for r in (debug_info or {}).get("acquisition_records", []))
+    if timeouts:
+        limits.append(f"Full text timed out for {timeouts} paper(s). Only available abstracts could be checked for those papers.")
     if not limits:
         limits.append("Findings are bounded by the open-access academic literature retrieved during the research session.")
     return limits
@@ -917,8 +920,8 @@ async def synthesize_report(
     uncertainty_note = ""
     if anchor_confidence == "uncertain":
         if anchor_paper and alternate_paper:
-            y1 = getattr(anchor_paper, "publicationYear", 2024) or 2024
-            y2 = getattr(alternate_paper, "publicationYear", 2024) or 2024
+            y1 = anchor_paper.publicationYear or "year unavailable"
+            y2 = alternate_paper.publicationYear or "year unavailable"
             uncertainty_note = f"Source paper uncertain: '{anchor_paper.title}' ({y1}) or '{alternate_paper.title}' ({y2})."
         elif anchor_paper:
             uncertainty_note = f"Source paper selection is marked uncertain for '{anchor_paper.title}'."

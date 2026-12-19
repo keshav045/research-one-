@@ -2202,8 +2202,8 @@ def classify_verified_absence_vs_unverified(
         has_pdf_passages = any(getattr(ps, "source_kind", "pdf") == "pdf" for ps in (getattr(p, "passages", None) or []))
         if pdf_st == "FAILED" or is_abs or (src_st == "none" and not has_pdf_passages):
             reason_txt = (
-                f"Full text was unavailable for {p.title} (pdf_status={pdf_st}, evidence_source={src_st}); "
-                "we could not verify the requested metric."
+                f"Full text was unavailable for {p.title}. "
+                "The requested metric could not be verified."
             )
             ev_id = f"unv-{hashlib.sha256((p.id + reason_txt).encode('utf-8')).hexdigest()[:10]}"
             if ev_id in existing_ids:

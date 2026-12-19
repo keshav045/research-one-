@@ -1,105 +1,63 @@
-"""
-ResearchLens — Local Runner
-============================
-Launches both the FastAPI backend (port 8000) and the Streamlit UI (port 8501)
-concurrently for local development or usage.
-"""
+"""Launch ResearchLens locally with an optional Streamlit-only demo mode."""
 
+import argparse
 import os
 import subprocess
 import sys
 import time
-import webbrowser
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
 VENV_PYTHON = ROOT_DIR / "venv" / "Scripts" / "python.exe"
-
 if not VENV_PYTHON.exists():
     VENV_PYTHON = Path(sys.executable)
 
-def main():
-    print("=" * 70)
-    print("           RESEARCHLENS — LOCAL APPLICATION RUNNER")
-    print("=" * 70)
-    print(f"Working Directory: {ROOT_DIR}")
-    print(f"Python:            {VENV_PYTHON}")
-    print()
 
-    # 1. Start FastAPI backend
-    print("🚀 [1/2] Starting FastAPI backend on http://127.0.0.1:8000 ...")
-    backend_cmd = [
-        str(VENV_PYTHON),
-        "-m",
-        "uvicorn",
-        "backend.main:app",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8000",
-        "--log-level",
-        "info",
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--demo", action="store_true", help="Run only the local UI with private session history and tracing off.")
+    args = parser.parse_args()
+    env = os.environ.copy()
+    commands = {}
+    if args.demo:
+        env.update(RESEARCHLENS_DEMO="1", LANGSMITH_TRACING="false", LANGCHAIN_TRACING_V2="false")
+    else:
+        # Streamlit runs its own pipeline. Avoid loading a second set of idle models.
+        env.setdefault("SKIP_MODEL_WARMUP", "true")
+        commands["API"] = ["uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", "8000"]
+        print("API documentation at http://127.0.0.1:8000/docs")
+
+    commands["Workspace"] = [
+        "streamlit", "run", "streamlit_app.py", "--server.port", "8501",
+        "--server.address", "127.0.0.1", "--server.headless", "false",
+        "--browser.serverAddress", "127.0.0.1",
     ]
-    backend_proc = subprocess.Popen(
-        backend_cmd,
-        cwd=str(ROOT_DIR),
-        stdout=None,
-        stderr=None,
-    )
-
-    # Allow backend a moment to spin up
-    time.sleep(3)
-
-    # 2. Start Streamlit UI
-    print("🚀 [2/2] Starting Streamlit interface on http://localhost:8501 ...")
-    streamlit_cmd = [
-        str(VENV_PYTHON),
-        "-m",
-        "streamlit",
-        "run",
-        "streamlit_app.py",
-        "--server.port",
-        "8501",
-        "--server.headless",
-        "false",
-    ]
-    frontend_proc = subprocess.Popen(
-        streamlit_cmd,
-        cwd=str(ROOT_DIR),
-        stdout=None,
-        stderr=None,
-    )
-
-    print()
-    print("=" * 70)
-    print(" ResearchLens is now running locally!")
-    print("   • Web Interface:    http://localhost:8501")
-    print("   • Backend API:      http://127.0.0.1:8000")
-    print("   • API Health Check: http://127.0.0.1:8000/health")
-    print("   • API Swagger Docs: http://127.0.0.1:8000/docs")
-    print("=" * 70)
-    print("Press Ctrl+C to stop both servers.")
-    print()
-
+    print("Opening ResearchLens at http://127.0.0.1:8501")
+    print("Press Ctrl+C to stop.")
+    processes = {}
     try:
-        # Keep runner alive while processes run
+        for name, command in commands.items():
+            processes[name] = subprocess.Popen([str(VENV_PYTHON), "-m", *command], cwd=ROOT_DIR, env=env)
         while True:
-            if backend_proc.poll() is not None:
-                print("⚠️ FastAPI backend exited unexpectedly.")
-                break
-            if frontend_proc.poll() is not None:
-                print("⚠️ Streamlit UI exited.")
-                break
-            time.sleep(1)
+            for name, proc in processes.items():
+                if proc.poll() is not None:
+                    print(f"{name} stopped with exit code {proc.returncode}.")
+                    return proc.returncode
+            time.sleep(0.5)
     except KeyboardInterrupt:
-        print("\n🛑 Shutting down ResearchLens local servers...")
+        return 0
     finally:
-        if backend_proc.poll() is None:
-            backend_proc.terminate()
-        if frontend_proc.poll() is None:
-            frontend_proc.terminate()
-        print("Done.")
+        for proc in processes.values():
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in processes.values():
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 

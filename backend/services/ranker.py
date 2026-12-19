@@ -7,7 +7,6 @@ using semantic reranking, citation counts, and title relevance bonuses.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
 import re
@@ -315,7 +314,7 @@ async def citation_chasing(
 
     async with _s2_limiter:
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
+            async with httpx.AsyncClient(timeout=8.0) as client:
                 params = {
                     "fields": "references.paperId,references.title,references.citationCount,references.year,references.externalIds,references.abstract,references.fieldsOfStudy,references.authors"
                 }
@@ -326,21 +325,11 @@ async def citation_chasing(
                     headers=headers,
                 )
                 if resp.status_code == 429:
-                    is_auth = bool(getattr(settings, "SEMANTIC_SCHOLAR_API_KEY", "") and settings.SEMANTIC_SCHOLAR_API_KEY.strip())
-                    if not is_auth:
-                        logger.info("[CitationChasing] Unauthenticated S2 batch rate limited (429); skipping retry.")
-                        return [], Counter(), {}
-                    retry_after = resp.headers.get("Retry-After")
-                    wait_sec = float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.0
-                    logger.info("[CitationChasing] S2 batch rate limited; sleeping %.1fs before retry...", wait_sec)
+                    from .paper_retrieval import _parse_retry_after, _record_s2_rate_limited
+                    wait_sec = _parse_retry_after(resp.headers.get("Retry-After"))
                     _s2_limiter.penalize(wait_sec)
-                    await asyncio.sleep(wait_sec)
-                    resp = await client.post(
-                        S2_BATCH_API,
-                        params=params,
-                        json={"ids": batch_ids},
-                        headers=headers,
-                    )
+                    _record_s2_rate_limited(wait_sec)
+                    return [], Counter(), {}
                 from .paper_retrieval import _record_s2_call
                 _record_s2_call(
                     f"batch_refs:{len(batch_ids)}",
@@ -421,7 +410,7 @@ async def citation_chasing(
             title=r_title,
             authors=authors_list,
             citationCount=max(r.get("citationCount") or 0, getattr(matched_existing, "citationCount", 0) or 0),
-            publicationYear=r.get("year") or (matched_existing.publicationYear if matched_existing else 2020),
+            publicationYear=r.get("year") or (matched_existing.publicationYear if matched_existing else 0),
             journalConference=(matched_existing.journalConference if matched_existing and matched_existing.journalConference else fields_str) or "Computer Science",
             doi=doi or "",
             source=matched_existing.source if matched_existing else "Semantic Scholar",
@@ -439,6 +428,8 @@ async def select_anchor_paper(
     papers: list[Paper],
     title_guesses: Optional[list[str]] = None,
     question: str = "",
+    *,
+    allow_citation_chasing: bool = True,
 ) -> tuple[Optional[Paper], list[Paper], dict[str, Any]]:
     """
     Selects the foundational anchor paper for factual-lookup questions using simple rules:
@@ -542,7 +533,7 @@ async def select_anchor_paper(
         and any(_text_matches_key_term(p.title, kt) for kt in key_terms)
         for p in papers
     )
-    if not is_mocked_chasing and (get_s2_rate_limited_count() > 0 or has_strong_gated_in_pool):
+    if not allow_citation_chasing or (not is_mocked_chasing and (get_s2_rate_limited_count() > 0 or has_strong_gated_in_pool)):
         chased_papers, ref_counter, ref_citers = [], Counter(), {}
     else:
         chased_papers, ref_counter, ref_citers = await citation_chasing(papers, key_terms)
@@ -607,9 +598,9 @@ async def select_anchor_paper(
         max_ref_count = max([getattr(p, "_effective_ref_count", 0) for p in chasing_candidates] + [1])
         max_cites = max([get_cites(p) for p in chasing_candidates] + [1])
         max_log_cites = math.log(max_cites + 1)
-        years = [getattr(p, "publicationYear", 2024) or 2024 for p in chasing_candidates]
-        min_year = min(years) if years else 2014
-        max_year = max(years) if years else 2024
+        years = [p.publicationYear for p in chasing_candidates if p.publicationYear]
+        min_year = min(years, default=0)
+        max_year = max(years, default=0)
 
         scored_chasing: list[tuple[Paper, float]] = []
         for p in chasing_candidates:
@@ -617,9 +608,8 @@ async def select_anchor_paper(
             norm_ref = (rf / max_ref_count) if max_ref_count > 0 else 0.0
             c = get_cites(p)
             norm_cites = (math.log(c + 1) / max_log_cites) if max_log_cites > 0 else 0.0
-            yr = getattr(p, "publicationYear", 2024) or 2024
-            yr_clamped = max(1950, min(2026, yr))
-            earliness = ((max_year - yr_clamped + 1) / (max_year - min_year + 1)) if max_year > min_year else 1.0
+            yr = p.publicationYear
+            earliness = (max_year - yr + 1) / (max_year - min_year + 1) if yr else 0.0
             base_score = 0.5 * norm_ref + 0.3 * norm_cites + 0.2 * earliness
             t_weight = getattr(p, "_term_weight", 1.0)
             scored_chasing.append((p, base_score * t_weight))

@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
+import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -42,13 +43,15 @@ _model: Optional[object] = None
 _active_model_name: Optional[str] = None
 
 # ── Query LRU Cache ──────────────────────────────────────────────────────────
-_query_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+_query_cache: OrderedDict[tuple[str, int, str], np.ndarray] = OrderedDict()
+_query_lock = threading.Lock()
 _QUERY_CACHE_MAXSIZE: int = 256
 
 
 def clear_query_cache() -> None:
     """Clear in-memory LRU query cache."""
-    _query_cache.clear()
+    with _query_lock:
+        _query_cache.clear()
 
 
 # ── SQLite Disk Cache ────────────────────────────────────────────────────────
@@ -91,7 +94,8 @@ def _compute_cache_key(model_name: str, max_length: int, text: str) -> str:
     h = hashlib.sha256()
     h.update(model_name.encode("utf-8"))
     h.update(str(max_length).encode("utf-8"))
-    h.update(text[:1000].encode("utf-8"))
+    limit = 4000 if model_name == "text-embedding-3-small" else 1000
+    h.update(text[:limit].encode("utf-8"))
     return h.hexdigest()
 
 
@@ -151,6 +155,7 @@ def reset_model() -> None:
     _tokenizer = None
     _model = None
     _active_model_name = None
+    clear_query_cache()
 
 
 def get_model():
@@ -225,7 +230,7 @@ def _embed_openai(texts: list[str]) -> Optional[np.ndarray]:
         }
         all_vecs: list[np.ndarray] = []
         batch_size = 100
-        with httpx.Client(timeout=30.0) as client:
+        with httpx.Client(timeout=12.0) as client:
             for i in range(0, len(texts), batch_size):
                 batch = texts[i : i + batch_size]
                 # OpenAI returns 400 Bad Request on empty or purely whitespace strings.
@@ -240,15 +245,15 @@ def _embed_openai(texts: list[str]) -> Optional[np.ndarray]:
                     "dimensions": 384,
                 }
                 resp = None
-                for attempt in range(3):
+                for attempt in range(2):
                     try:
                         resp = client.post(url, json=payload, headers=headers)
                         resp.raise_for_status()
                         break
-                    except Exception as err:
-                        if attempt == 2:
-                            raise err
-                        time.sleep(0.5 * (2 ** attempt))
+                    except httpx.HTTPError as err:
+                        if attempt or (isinstance(err, httpx.HTTPStatusError) and err.response.status_code < 500):
+                            raise
+                        time.sleep(0.5)
 
                 if resp is None:
                     return None
@@ -291,7 +296,7 @@ def embed_texts(
         max_length if max_length is not None else getattr(settings, "EMBED_MAX_LENGTH", 128)
     )
     backend_mode = getattr(settings, "EMBEDDING_BACKEND", "local").lower()
-    use_openai = backend_mode in ("openai", "auto") and settings.is_openai_configured
+    use_openai = backend_mode in ("openai", "auto") and settings.is_openai_configured and not offline_evaluation.get()
     model_name = "text-embedding-3-small" if use_openai else (_active_model_name or settings.EMBEDDING_MODEL)
 
     # 1. Check disk cache first (applies to both OpenAI and local)
@@ -403,22 +408,28 @@ def embed_texts(
 def embed_query(query: str, max_length: Optional[int] = None) -> np.ndarray:
     """
     Encode a single query string into a normalized 2-D array of shape (1, D).
-    Uses an in-memory LRU cache (maxsize=256) keyed by query string.
+    Cache only matching models and input lengths. Never reuse a remote
+    embedding for local or offline retrieval.
     """
-    q_key = query.strip()
-    if q_key in _query_cache:
-        _query_cache.move_to_end(q_key)
-        return _query_cache[q_key].copy()
+    remote = (settings.EMBEDDING_BACKEND.lower() in ("auto", "openai")
+              and settings.is_openai_configured and not offline_evaluation.get())
+    model = "text-embedding-3-small" if remote else (_active_model_name or settings.EMBEDDING_MODEL)
+    q_key = (model, max_length if max_length is not None else settings.EMBED_MAX_LENGTH, query.strip())
+    with _query_lock:
+        if q_key in _query_cache:
+            _query_cache.move_to_end(q_key)
+            return _query_cache[q_key].copy()
 
     # BGE models benefit from instruction prefix on queries
     q_text = query
-    if _active_model_name and "bge" in _active_model_name.lower() and not query.startswith("Represent this"):
+    if "bge" in model.lower() and not query.startswith("Represent this"):
         q_text = f"Represent this sentence for searching relevant passages: {query}"
 
     emb = embed_texts([q_text], max_length=max_length)
 
-    _query_cache[q_key] = emb.copy()
-    if len(_query_cache) > _QUERY_CACHE_MAXSIZE:
-        _query_cache.popitem(last=False)
+    with _query_lock:
+        _query_cache[q_key] = emb.copy()
+        if len(_query_cache) > _QUERY_CACHE_MAXSIZE:
+            _query_cache.popitem(last=False)
 
     return emb

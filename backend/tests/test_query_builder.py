@@ -349,20 +349,25 @@ class TestLiveArxivRetrievesVaswani:
             f"Expected year 2017, got {vaswani_paper.publicationYear}"
         )
 
-    def test_no_hardcoded_terms_in_queries_sent_to_arxiv(self):
+    def test_no_hardcoded_terms_in_queries_sent_to_arxiv(self, monkeypatch):
         """
         Re-run retrieval but intercept the arXiv HTTP call to verify that
         the search_query parameter does NOT contain 'empirical evaluation'
         or 'benchmark'.
         """
         import httpx
+        from backend.config import settings
+
+        # The prior live test can populate the entire search cache.
+        monkeypatch.setattr(settings, "DISABLE_CACHE", True)
 
         captured_urls: list[str] = []
 
         original_get = httpx.AsyncClient.get
 
         async def _spy_get(self_inner, url, **kwargs):
-            captured_urls.append(str(url))
+            if "search_query" in kwargs.get("params", {}):
+                captured_urls.append(str(kwargs["params"]["search_query"]))
             return await original_get(self_inner, url, **kwargs)
 
         with patch.object(httpx.AsyncClient, "get", _spy_get):

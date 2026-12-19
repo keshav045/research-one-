@@ -1,5 +1,5 @@
 {
-  "dataset_path": "C:\\Users\\kesha\\OneDrive\\Desktop\\research-one\\evaluation\\dataset.json",
+  "dataset_path": "evaluation/dataset.json",
   "evaluation_mode": "retrieval_ranking",
   "queries_evaluated": 5,
   "question_type_filter": null,

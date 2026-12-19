@@ -25,7 +25,8 @@ import math
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
@@ -861,7 +862,8 @@ def _extract_passages_with_diagnostics(
         # Per-page extraction: do NOT abort later Appendix/Table pages after References
         for page_num, raw_text in enumerate(page_raw_texts, start=1):
 
-            raw_lines_raw = raw_text.split("\n")
+            # Some PDFs extract an undecodable list marker at the start of a line.
+            raw_lines_raw = re.sub(r"(?m)^[ \t]*\ufffd[ \t]+", "", raw_text).split("\n")
             # Join standalone section numbers ('3', '3.1', '5.2') separated by newline from their heading title
             raw_lines: list[str] = []
             li_idx = 0
@@ -1088,6 +1090,33 @@ def _extract_passages_with_diagnostics(
         return [], meta
 
 
+_parsed_pdfs: OrderedDict[tuple, tuple[list[PaperPassage], dict[str, Any]]] = OrderedDict()
+_parsed_lock = threading.Lock()
+
+
+def _parse_document(paper_id: str, content: bytes, document_hash: str):
+    """Cache successful parses only. Indexing mutates passages, so never share instances."""
+    key = (document_hash, paper_id, settings.MAX_PDF_PAGES, settings.MAX_PASSAGES_PER_PAPER,
+           settings.ENABLE_PDF_OCR)
+    if settings.DISABLE_CACHE:
+        return _extract_passages_with_diagnostics(paper_id, content, document_hash)
+    with _parsed_lock:
+        cached = _parsed_pdfs.get(key)
+        if cached is not None:
+            _parsed_pdfs.move_to_end(key)
+    if cached is not None:
+        return deepcopy(cached)
+
+    parsed = _extract_passages_with_diagnostics(paper_id, content, document_hash)
+    if parsed[0] and len(parsed[0]) <= 300:
+        snapshot = deepcopy(parsed)
+        with _parsed_lock:
+            _parsed_pdfs[key] = snapshot
+            if len(_parsed_pdfs) > 32:
+                _parsed_pdfs.popitem(last=False)
+    return parsed
+
+
 def _extract_passages_from_pdf_bytes(paper_id: str, pdf_bytes: bytes) -> list[PaperPassage]:
     """Extract structured passages from PDF bytes (backward-compatible signature)."""
     passages, _ = _extract_passages_with_diagnostics(paper_id, pdf_bytes)
@@ -1098,7 +1127,7 @@ def create_abstract_fallback_passage(paper: Paper) -> list[PaperPassage]:
     """Creates an abstract-only fallback passage when PDF cannot be retrieved (no fabricated page)."""
     abstract = (paper.abstract or "").strip()
     if not abstract:
-        abstract = f"{paper.title}. Published by {', '.join(paper.authors[:3])} in {paper.publicationYear}."
+        return []
 
     return [
         PaperPassage(
@@ -1300,10 +1329,10 @@ def _finalize_abstract_paper(
     passages = create_abstract_fallback_passage(paper)
     paper.passages = passages
     paper.passages_json = json.dumps([p.model_dump() for p in passages])
-    paper.is_abstract_only = True
+    paper.is_abstract_only = bool(passages)
     paper.pdf_status = pdf_status
-    paper.evidence_status = "ABSTRACT_ONLY"
-    paper.evidence_source = "abstract_only"
+    paper.evidence_status = "ABSTRACT_ONLY" if passages else "UNAVAILABLE"
+    paper.evidence_source = "abstract_only" if passages else "none"
     canon_id = getattr(paper, "canonical_id", None) or paper.id
     paper.canonical_id = canon_id
     record = AcquisitionRecord(
@@ -1312,14 +1341,14 @@ def _finalize_abstract_paper(
         version=getattr(paper, "version", None) or "",
         provider=paper.source or "",
         attempted_urls=list(attempted_urls),
-        status="abstract_only",
+        status="abstract_only" if passages else "failed",
         error_code=error_code,
         http_status=http_status,
         bytes=bytes_count,
         page_count=page_count,
         text_chars=text_chars,
         document_hash=document_hash,
-        evidence_source="abstract_only",
+        evidence_source=paper.evidence_source,
         elapsed_ms=elapsed_ms,
         cached=cached,
         extraction_warnings=list(warnings or []),
@@ -1327,14 +1356,17 @@ def _finalize_abstract_paper(
     return passages, record
 
 
-async def extract_paper_passages_with_record(paper: Paper) -> tuple[list[PaperPassage], AcquisitionRecord]:
+async def extract_paper_passages_with_record(
+    paper: Paper, *, attempted_urls: Optional[list[str]] = None,
+) -> tuple[list[PaperPassage], AcquisitionRecord]:
     """Download and extract passages for a paper, returning (passages, AcquisitionRecord)."""
     t0 = time.perf_counter()
     canon_id = getattr(paper, "canonical_id", None) or paper.id
     paper.canonical_id = canon_id
 
     pdf_urls = await resolve_paper_pdf_urls(paper)
-    attempted_urls: list[str] = []
+    if attempted_urls is None:
+        attempted_urls = []
     last_http_status: Optional[int] = None
     last_error_code: Optional[str] = "no_pdf_url" if not pdf_urls else "download_failed"
     last_bytes = 0
@@ -1362,7 +1394,7 @@ async def extract_paper_passages_with_record(paper: Paper) -> tuple[list[PaperPa
             doc_hash = dl.get("document_hash") or hashlib.sha256(pdf_bytes).hexdigest()
             last_hash = doc_hash
             passages, parse_meta = await asyncio.to_thread(
-                _extract_passages_with_diagnostics,
+                _parse_document,
                 paper.id,
                 pdf_bytes,
                 document_hash=doc_hash,
@@ -1444,7 +1476,7 @@ async def extract_paper_passages(paper: Paper) -> list[PaperPassage]:
 
 
 async def extract_passages_with_telemetry(
-    papers: list[Paper], max_workers: int = 6
+    papers: list[Paper], max_workers: int = 6, *, timeout_per_paper: float = 0,
 ) -> tuple[list[Paper], list[AcquisitionRecord]]:
     """
     Extract passages concurrently across candidate papers and emit AcquisitionRecord per paper.
@@ -1467,7 +1499,21 @@ async def extract_passages_with_telemetry(
             records_by_idx[idx] = rec
             return p
         async with sem:
-            _, rec = await extract_paper_passages_with_record(p)
+            started = time.monotonic()
+            attempted: list[str] = []
+            try:
+                if timeout_per_paper > 0:
+                    _, rec = await asyncio.wait_for(
+                        extract_paper_passages_with_record(p, attempted_urls=attempted),
+                        timeout_per_paper,
+                    )
+                else:
+                    _, rec = await extract_paper_passages_with_record(p)
+            except asyncio.TimeoutError:
+                _, rec = _finalize_abstract_paper(
+                    p, attempted, error_code="pdf_timeout",
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
             records_by_idx[idx] = rec
             return p
 

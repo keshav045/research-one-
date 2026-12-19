@@ -28,8 +28,8 @@ import uuid
 
 from ..config import offline_evaluation, settings
 from ..models.schemas import Paper, ResearchDepth, ResearchSource
-from .query_planner import QueryPlan, plan_research_queries
-from .ranker import validate_title_guesses
+from .query_planner import QueryPlan, is_single_paper_lookup, plan_research_queries
+from .ranker import normalize_paper_title, validate_title_guesses
 
 logger = logging.getLogger(__name__)
 
@@ -477,10 +477,8 @@ def summarize_source_status(statuses: Optional[dict[str, str]] = None) -> str:
 
 
 def reset_retrieval_session() -> None:
-    global _arxiv_cooldown_until, _oa_cooldown_until
     with _retrieval_state_lock:
-        _arxiv_cooldown_until = 0.0
-        _oa_cooldown_until = 0.0
+        # A new investigation must still respect provider-wide cooldowns.
         state = _retrieval_state.get()
         empty = _RetrievalState()
         state.errors = empty.errors
@@ -628,7 +626,7 @@ def _parse_arxiv_xml(xml_text: str) -> list[Paper]:
                 authors.append(name_el.text.strip())
 
         published_el = entry.find("atom:published", ns)
-        pub_year = 2024
+        pub_year = 0  # Unknown year in the integer-based Paper schema.
         if published_el is not None and published_el.text:
             try:
                 pub_year = int(published_el.text[:4])
@@ -639,7 +637,8 @@ def _parse_arxiv_xml(xml_text: str) -> list[Paper]:
         journal = journal_el.text.strip() if journal_el is not None and journal_el.text else "arXiv"
 
         doi_el = entry.find("arxiv:doi", ns)
-        doi = doi_el.text.strip() if doi_el is not None and doi_el.text else (f"10.48550/arXiv.{arxiv_id}" if arxiv_id else "")
+        base_id = re.sub(r"v\d+$", "", arxiv_id)
+        doi = doi_el.text.strip() if doi_el is not None and doi_el.text else (f"10.48550/arXiv.{base_id}" if base_id else "")
 
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else None
 
@@ -758,9 +757,9 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
                         _record_s2_rate_limited(retry_after_sec=wait_sec)
                         _record_s2_call(query, 429, 0, error="Semantic Scholar rate limit reached", duration_ms=dur_ms)
                         _s2_limiter.penalize(wait_sec)
-                        if not is_authenticated:
+                        if not is_authenticated or attempt == max_attempts:
                             return []
-                        await asyncio.sleep(wait_sec)
+                        # The limiter waits before the next attempt.
                         continue
 
                     if resp.status_code >= 500:
@@ -768,6 +767,8 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
                         logger.warning("[S2] Semantic Scholar HTTP %d server error for query '%s' (attempt %d/%d)", resp.status_code, query[:40], attempt, max_attempts)
                         _record_retrieval_error("Semantic Scholar server error")
                         _record_s2_call(query, resp.status_code, 0, error="Semantic Scholar server error", duration_ms=dur_ms)
+                        if attempt == max_attempts:
+                            return []
                         await asyncio.sleep(2.0 * attempt)
                         continue
 
@@ -783,7 +784,9 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
                     papers: list[Paper] = []
 
                     for p_data in raw_papers:
-                        title = p_data.get("title", "").strip()
+                        if not isinstance(p_data, dict):
+                            continue
+                        title = (p_data.get("title") or "").strip()
                         if not title:
                             continue
 
@@ -794,23 +797,23 @@ async def _fetch_s2_with_retry(query: str, limit: int, headers: dict) -> list[Pa
 
                         authors = [
                             a.get("name", "").strip()
-                            for a in p_data.get("authors", [])
-                            if a.get("name", "").strip()
+                            for a in (p_data.get("authors") or [])
+                            if isinstance(a, dict) and (a.get("name") or "").strip()
                         ]
 
                         pdf_url = (p_data.get("openAccessPdf") or {}).get("url")
                         if not pdf_url and arxiv_id:
                             pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
 
-                        clean_id = f"s2-{p_data.get('paperId', '')[:12]}"
+                        clean_id = f"s2-{(p_data.get('paperId') or uuid.uuid4().hex)[:12]}"
                         citation_count = p_data.get("citationCount") or 0
 
                         paper = Paper(
                             id=clean_id,
                             title=title,
                             authors=authors or ["Unknown"],
-                            publicationYear=p_data.get("year") or 2024,
-                            journalConference=p_data.get("publicationVenue", {}).get("name", "Semantic Scholar") if isinstance(p_data.get("publicationVenue"), dict) else "Semantic Scholar",
+                            publicationYear=p_data.get("year") or 0,
+                            journalConference=(p_data["publicationVenue"].get("name") or "Semantic Scholar") if isinstance(p_data.get("publicationVenue"), dict) else "Semantic Scholar",
                             doi=doi or (f"10.48550/arXiv.{arxiv_id}" if arxiv_id else ""),
                             source="Semantic Scholar",
                             abstract=abstract,
@@ -947,17 +950,8 @@ async def enrich_papers_with_s2(papers: list[Paper]) -> list[Paper]:
                         _record_s2_call(f"batch:{len(batch_ids)}", 429, 0, error="Semantic Scholar batch rate limited", duration_ms=dur_ms)
                         _record_retrieval_error("Semantic Scholar batch rate limited")
                         _s2_limiter.penalize(wait_sec)
-                        if not is_authenticated:
-                            logger.info("[S2-Batch] Unauthenticated S2 batch rate limited; continuing with OpenAlex enrichment.")
-                            break
-                        await asyncio.sleep(wait_sec)
-                        resp = await client.post(
-                            S2_BATCH_API,
-                            params=params,
-                            json={"ids": batch_ids},
-                            headers=headers,
-                        )
-                        dur_ms = int((time.time() - t0) * 1000)
+                        # Optional metadata can fall back to OpenAlex immediately.
+                        break
 
                     if resp.status_code != 200:
                         _record_provider_event("Semantic Scholar", "errors")
@@ -994,7 +988,7 @@ async def enrich_papers_with_s2(papers: list[Paper]) -> list[Paper]:
                                     if target_paper.journalConference in ("arXiv", "Semantic Scholar", "unknown", "") or not target_paper.journalConference:
                                         target_paper.journalConference = v_clean
                                         modified = True
-                                if year and isinstance(year, int) and (not target_paper.publicationYear or target_paper.publicationYear == 2024):
+                                if year and isinstance(year, int) and not target_paper.publicationYear:
                                     target_paper.publicationYear = year
                                     modified = True
                                 if authors_data and isinstance(authors_data, list):
@@ -1117,7 +1111,7 @@ def _parse_openalex_work(w: dict) -> Optional[Paper]:
     if not authors:
         authors = ["Unknown"]
 
-    pub_year = w.get("publication_year") or 2024
+    pub_year = w.get("publication_year") or 0
 
     venue = "OpenAlex"
     primary_loc = w.get("primary_location")
@@ -1422,6 +1416,19 @@ async def retrieve_candidate_papers(
 
     valid_guesses = validate_title_guesses(plan.get("title_guesses", []))
     source_values = [s.value if hasattr(s, "value") else str(s) for s in sources]
+    # Stop broadening each provider's search only for a paper explicitly named
+    # by the user. A guessed title alone cannot narrow a literature search.
+    exact_title = ""
+    if depth_val == "Quick" and len(valid_guesses) == 1 and is_single_paper_lookup(question):
+        title = normalize_paper_title(valid_guesses[0])
+        if len(title.split()) >= 4 and f" {title} " in f" {normalize_paper_title(question)} ":
+            exact_title = title
+
+    def found_requested_paper(papers: list[Paper]) -> bool:
+        return bool(exact_title) and any(
+            normalize_paper_title(p.title) == exact_title and p.pdfUrl and len(p.abstract.strip()) >= 20
+            for p in papers
+        )
 
     arxiv_candidates: list[Paper] = []
     openalex_candidates: list[Paper] = []
@@ -1454,6 +1461,8 @@ async def retrieve_candidate_papers(
                         r = await _fetch_arxiv_query(expr, fetch_limit)
                         if isinstance(r, list):
                             arxiv_candidates.extend(r)
+                            if found_requested_paper(r):
+                                break
                     except (asyncio.TimeoutError, httpx.TimeoutException):
                         _record_provider_timeout("arXiv")
                     except Exception:
@@ -1479,21 +1488,34 @@ async def retrieve_candidate_papers(
                 if q not in openalex_queries:
                     openalex_queries.append(q)
 
+            if exact_title:
+                openalex_queries.remove(valid_guesses[0])
+                openalex_queries.insert(0, valid_guesses[0])
             selected_oa_queries = openalex_queries[:6]
+            results = [[] for _ in selected_oa_queries]
+
+            async def fetch_one(index: int) -> None:
+                try:
+                    results[index] = await _fetch_openalex_query(selected_oa_queries[index], limit=35)
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    _record_provider_timeout("OpenAlex")
+                except Exception:
+                    _record_provider_event("OpenAlex", "errors")
+
             if selected_oa_queries:
-                # Probe first query sequentially so a 429 triggers cooldown/stale fallback before parallel calls
-                first_res = await _fetch_openalex_query(selected_oa_queries[0], limit=35)
-                if first_res:
-                    openalex_candidates.extend(first_res)
-                for oq in selected_oa_queries[1:]:
-                    try:
-                        res = await _fetch_openalex_query(oq, limit=35)
-                        if isinstance(res, list):
-                            openalex_candidates.extend(res)
-                    except (asyncio.TimeoutError, httpx.TimeoutException):
-                        _record_provider_timeout("OpenAlex")
-                    except Exception:
-                        _record_provider_event("OpenAlex", "errors")
+                # Probe for rate limiting before starting bounded batches.
+                # Preserve query order and any results received before a timeout.
+                width = max(1, min(3, settings.MAX_CONCURRENT_REQUESTS - 2))
+                try:
+                    await fetch_one(0)
+                    for start in range(1, len(results), width):
+                        if any(found_requested_paper(batch) for batch in results):
+                            break
+                        stop = min(start + width, len(results))
+                        await asyncio.gather(*(fetch_one(i) for i in range(start, stop)))
+                finally:
+                    for papers in results:
+                        openalex_candidates.extend(papers)
             if get_oa_rate_limited_count() > 0:
                 set_source_status("OpenAlex", "RATE_LIMITED")
             else:
@@ -1526,6 +1548,8 @@ async def retrieve_candidate_papers(
                     s2_res = await _fetch_semantic_scholar_query(s2_q, min(s2_limit, 40))
                     if s2_res:
                         s2_candidates.extend(s2_res)
+                        if found_requested_paper(s2_res):
+                            break
                 except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
                     _record_provider_timeout("Semantic Scholar")
                     logger.warning("[S2] Semantic Scholar request timed out for '%s': %s", s2_q[:40], exc)
@@ -1544,8 +1568,28 @@ async def retrieve_candidate_papers(
         else:
             set_source_status("Semantic Scholar", "NOT_USED")
 
-    # Execute all three academic source branches in parallel!
-    await asyncio.gather(_run_arxiv_branch(), _run_openalex_branch(), _run_s2_branch(), return_exceptions=True)
+    async def search_source(source, branch, results):
+        seconds = settings.QUICK_SEARCH_SECONDS if depth_val == "Quick" else 0
+        try:
+            await asyncio.wait_for(branch(), timeout=seconds if seconds > 0 else None)
+        except asyncio.TimeoutError:
+            _record_provider_timeout(source)
+            _record_retrieval_error(f"{source} search timed out. Coverage may be incomplete.")
+            if results:
+                set_source_status(source, "PARTIAL")
+            elif get_source_status()[source] != "RATE_LIMITED":
+                set_source_status(source, "TIMEOUT")
+        except Exception:
+            logger.exception("Search failed for %s", source)
+            _record_provider_event(source, "errors")
+            _record_retrieval_error(f"{source} search was unavailable.")
+            set_source_status(source, "PARTIAL" if results else "ERROR")
+
+    await asyncio.gather(
+        search_source("arXiv", _run_arxiv_branch, arxiv_candidates),
+        search_source("OpenAlex", _run_openalex_branch, openalex_candidates),
+        search_source("Semantic Scholar", _run_s2_branch, s2_candidates),
+    )
 
     # Log candidates per source and how many came from citation-sorted path
     logger.info(

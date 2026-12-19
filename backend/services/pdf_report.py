@@ -74,7 +74,7 @@ def _pdf_ellipsize(text: str, max_w: float, fontsize: float, fontname: str = "he
     return text.rstrip() + "..."
 
 
-def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes:
+def build_pdf_report(inv: ResearchInvestigation, validate: bool = True, *, diagnostics: bool = True) -> bytes:
     """Construct an academic-quality, publication-ready PDF document using PyMuPDF."""
     try:
         import pymupdf as fitz
@@ -138,8 +138,9 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         or ((inv.debug or {}).get("stop_reasons") if isinstance(inv.debug, dict) else None)
         or []
     )
+    status_label = f"{pub_status} ({pub_path})" if diagnostics else pub_status
     meta_line = (
-        f"Date: {created_str}   |   Publication Status: {pub_status} ({pub_path})   |   "
+        f"Date: {created_str}   |   Publication Status: {status_label}   |   "
         f"Confidence: {inv.research_confidence}   |   Citation Integrity: {integrity_disp}   |   Papers: {inv.papersAnalyzed}{prov_suffix}"
     )
     meta_lines = _pdf_wrap(_pdf_safe(meta_line), content_w - 32.0, 8.0) or [_pdf_safe(meta_line)]
@@ -232,7 +233,7 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         nonlocal current_page, y_cursor
         # Never print a [N] that has no entry in the reference list.
         if not preserve_source_quote:
-            n_refs = len(rep.references or [])
+            n_refs = len(rep.cited_references or rep.references)
             parts = re.split(r"(“[^”]*”)", text)
             for index in range(0, len(parts), 2):
                 parts[index] = re.sub(r"\[(\d+)\]", lambda m: m[0] if 1 <= int(m[1]) <= n_refs else "", parts[index])
@@ -265,11 +266,12 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
             f"and {snapshot.structured_claims_count} cited data entries."
         )
 
-    render_heading("Publication Diagnostics & Stop Reasons")
-    render_paragraph(
-        f"Publication Status: {pub_status} | Publication Path: {pub_path} | "
-        f"Stop Reason(s): {', '.join(stop_reasons) if stop_reasons else 'none recorded'}."
-    )
+    if diagnostics:
+        render_heading("Publication Diagnostics & Stop Reasons")
+        render_paragraph(
+            f"Publication Status: {pub_status} | Publication Path: {pub_path} | "
+            f"Stop Reason(s): {', '.join(stop_reasons) if stop_reasons else 'none recorded'}."
+        )
     if pub_status == "FAILED" and getattr(inv, "failure_reason", None):
         render_paragraph(f"Audit / Publication Failure: {inv.failure_reason}")
 
@@ -278,6 +280,9 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
     if unresolved_traces:
         render_heading("Missing Requirements & Evidence Gaps")
         for mt in unresolved_traces:
+            if not diagnostics:
+                render_paragraph(f"- {mt.user_facing_gap or mt.description}")
+                continue
             render_paragraph(
                 f"- [{mt.status.upper()} | stage={mt.earliest_failed_stage}] {mt.user_facing_gap or mt.description} "
                 f"(basis={mt.confidence_basis}, retry={mt.retry_outcome})"
@@ -300,7 +305,7 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
                 entries = [f"{DIMENSION_LABELS.get(name, name)} — {value.status}" for name, value in cov.dimensions.items()]
                 render_paragraph(f"{cov.label}: " + ", ".join(entries))
 
-    if rep.methodology:
+    if rep.methodology and diagnostics:
         render_heading("Methodology")
         for line in rep.methodology.splitlines():
             if line.strip() and not line.startswith("### "):
@@ -352,7 +357,7 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
 
     # 2b. Evidence-Backed Method Comparison (only when verified evidence rows exist)
     if getattr(rep, "method_comparison", None):
-        render_heading("Evidence-Backed Method Comparison")
+        render_heading("Method Comparison" if len(rep.method_comparison) > 1 else "Method and Results")
         for mrow in rep.method_comparison:
             render_heading(mrow.method, level=2)
             anchor_id = rep.anchor_by_objective.get(mrow.objective_id)
@@ -383,9 +388,10 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
                 render_paragraph(p.text)
 
     # 4. Limitations
-    if rep.limitations:
+    limits = [line for line in rep.limitations if diagnostics or not line.startswith("Retrieval & Evidence Funnel:")]
+    if limits:
         render_heading("Limitations & Boundary Conditions")
-        for lim in rep.limitations:
+        for lim in limits:
             render_paragraph(f"- {lim}")
 
     # 5. Conclusion
@@ -399,8 +405,10 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         render_heading("References")
         for idx, ref in enumerate(cited_refs, 1):
             authors_fmt = ", ".join(ref.authors[:3]) + (" et al" if len(ref.authors) > 3 else "")
-            ref_line = f"[{idx}] {ref.title} ({ref.publicationYear}). {authors_fmt}. {ref.journalConference or ref.source}."
-            if ref.doi:
+            ref_line = f"[{idx}] {ref.title} ({ref.publicationYear or 'year unavailable'}). {authors_fmt}. {ref.journalConference or ref.source}."
+            if ref.pdfUrl and ref.pdfUrl.startswith("https://arxiv.org/pdf/") and ref.doi.lower().startswith("10.48550/arxiv."):
+                ref_line += f" {ref.pdfUrl}"
+            elif ref.doi:
                 ref_line += f" DOI: {ref.doi}"
             render_paragraph(ref_line)
 
@@ -410,12 +418,19 @@ def build_pdf_report(inv: ResearchInvestigation, validate: bool = True) -> bytes
         render_heading("Sources Consulted (Background Literature)")
         for ref in consulted_refs:
             authors_fmt = ", ".join(ref.authors[:3]) + (" et al" if len(ref.authors) > 3 else "")
-            render_paragraph(f"- {ref.title} ({ref.publicationYear}). {authors_fmt}. {ref.journalConference or ref.source}.")
+            render_paragraph(f"- {ref.title} ({ref.publicationYear or 'year unavailable'}). {authors_fmt}. {ref.journalConference or ref.source}.")
 
     # 8. Evidence Appendix (Claim -> Page / Abstract Provenance Mapping)
     if getattr(rep, "evidence_appendix", None):
         render_heading("Evidence Appendix & Provenance Trace")
         for entry in rep.evidence_appendix:
+            if not diagnostics:
+                check_space(45)
+                render_paragraph(
+                    f'{entry.citation} {entry.paper_title} | {entry.page_or_source} | {entry.verdict}\n"{entry.quote}"',
+                    preserve_source_quote=True,
+                )
+                continue
             nli_label = entry.nli_label or entry.verdict
             basis = f"; {entry.verification_basis}" if entry.verification_basis else ""
             quote = f'Exact quote: "{entry.quote}"'

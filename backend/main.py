@@ -29,6 +29,8 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("researchlens")
+# HTTPX logs complete request URLs, including provider query credentials.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ── Load .env from backend and root directories ──────────────────────────────
 from dotenv import load_dotenv

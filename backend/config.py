@@ -222,6 +222,9 @@ class Settings(BaseSettings):
     RUN_MAX_PROVIDER_REQUESTS: int = 60
     MAX_LLM_TOKENS_PER_RUN: int = 16000
     MAX_CONCURRENT_REQUESTS: int = 6
+    # Quick mode bounds slow external providers without skipping verification.
+    QUICK_SEARCH_SECONDS: float = 12.0
+    QUICK_PDF_SECONDS: float = 15.0
 
     def get_nli_thresholds(self, model_name: Optional[str] = None) -> dict[str, float]:
         """Return calibrated NLI decision thresholds for the active or given NLI model."""
@@ -235,7 +238,7 @@ class Settings(BaseSettings):
         }
 
     # LangSmith Observability & Tracing
-    LANGSMITH_TRACING: bool = True
+    LANGSMITH_TRACING: bool = False
     LANGSMITH_API_KEY: str = ""
     LANGSMITH_PROJECT: str = "researchlens"
     LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"
@@ -272,6 +275,8 @@ class Settings(BaseSettings):
             return True
         if provider == "ollama":
             return True
+        if provider == "local":
+            return self.is_local_llm_configured
         # Auto-detect if user configured another cloud key (e.g. GEMINI_API_KEY while LLM_PROVIDER=openai)
         return (
             self.is_openai_configured

@@ -31,6 +31,8 @@ __pycache__/
 # ─── Runtime Artifacts ────────────────────────────────────────────────────────
 # SQLite database (created at runtime)
 *.db
+*.db-*
+*.sqlite
 *.sqlite3
 *.zip
 

@@ -5,7 +5,7 @@ Self-contained Streamlit application for autonomous academic literature synthesi
 PDF passage extraction, neural NLI claim verification, and citation integrity audits.
 
 Reuses the core async pipeline from backend/services/research_workflow.py without
-altering FastAPI or React behavior.
+requiring a separate FastAPI process.
 """
 
 from __future__ import annotations
@@ -21,14 +21,13 @@ import uuid
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
-from typing import List
+from typing import Any
 
 # ── Ensure Project Root is on sys.path ─────────────────────────────────────────
 _PROJECT_ROOT = Path(__file__).resolve().parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-import psutil
 import streamlit as st
 
 # ── Defensive Compatibility Patch for torch.accelerator ─────────────────────────
@@ -53,95 +52,55 @@ logging.basicConfig(
 )
 logger = logging.getLogger("researchlens.streamlit")
 
-# ── 1. Map st.secrets to os.environ BEFORE importing backend.config ───────────
-# This ensures that pydantic-settings picks up Streamlit Cloud secrets on startup.
-try:
-    if hasattr(st, "secrets"):
-        for k, v in st.secrets.items():
-            if isinstance(v, (str, int, float, bool)):
-                os.environ[k] = str(v)
-            elif isinstance(v, dict):
-                for sub_k, sub_v in v.items():
-                    os.environ[sub_k] = str(sub_v)
-except Exception as e:
-    logger.debug("st.secrets unavailable or empty: %s", e)
+# Read secrets only in the running app. Export helpers are also imported by tests
+# and other tools, which must keep their own database and tracing configuration.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# ── Map LangSmith & LangChain Tracing Secrets ────────────────────────────────
-_ls_key = os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGCHAIN_API_KEY")
-if _ls_key:
-    os.environ["LANGSMITH_API_KEY"] = _ls_key
-    os.environ["LANGCHAIN_API_KEY"] = _ls_key
 
-_ls_tracing = os.getenv("LANGSMITH_TRACING") or os.getenv("LANGCHAIN_TRACING_V2")
-if _ls_tracing:
-    os.environ["LANGSMITH_TRACING"] = _ls_tracing
-    os.environ["LANGCHAIN_TRACING_V2"] = _ls_tracing
+def _configure_streamlit() -> None:
+    from dotenv import load_dotenv
 
-_ls_proj = os.getenv("LANGSMITH_PROJECT") or os.getenv("LANGCHAIN_PROJECT") or "researchlens"
-os.environ["LANGSMITH_PROJECT"] = _ls_proj
-os.environ["LANGCHAIN_PROJECT"] = _ls_proj
-
-# ── 2. Memory & Resource-Conscious Streamlit Cloud Defaults ───────────────────
-# Community Cloud provides ~2 CPU cores and ~2.7 GB RAM. We configure:
-# - CPU device for PyTorch and NLI
-# - Fast startup (lazy model loading on demand)
-# - Lightweight DeBERTa-v3-small and BGE-small embeddings
-# - Single-threaded PyTorch to prevent CPU thread thrashing and memory bloat
-os.environ.setdefault("NLI_DEVICE", "cpu")
-os.environ.setdefault("SKIP_MODEL_WARMUP", "true")
-os.environ.setdefault("MAX_PDF_WORKERS", "4")
-os.environ.setdefault("NLI_MODEL", "cross-encoder/nli-deberta-v3-small")
-os.environ.setdefault("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
-os.environ.setdefault("EMBEDDING_BACKEND", "auto")
-os.environ.setdefault("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
-
-# Pick LLM provider: prioritize OpenAI if configured, otherwise Gemini if real key exists
-_openai_key = os.getenv("OPENAI_API_KEY", "")
-_gemini_key = os.getenv("GEMINI_API_KEY", "")
-if _openai_key and _openai_key.strip() not in ("your_openai_api_key_here", "xxx", ""):
-    os.environ.setdefault("LLM_PROVIDER", "openai")
-elif _gemini_key and _gemini_key.strip() not in ("your_gemini_api_key_here", "xxx", ""):
-    os.environ.setdefault("LLM_PROVIDER", "gemini")
-else:
-    os.environ.setdefault("LLM_PROVIDER", "openai")
-
-# Writable SQLite DB and Cache path (works locally and in ephemeral cloud container)
-import tempfile
-
-def _get_cloud_safe_db_url() -> str:
-    custom_url = os.getenv("DATABASE_URL")
-    if custom_url:
-        return custom_url
-
-    # Check if on Streamlit Cloud or containerized Linux
-    is_cloud = bool(
-        os.getenv("STREAMLIT_SHARING_MODE")
-        or os.getenv("HOSTNAME", "").startswith("streamlit")
-        or Path("/mount/src").exists()
-    )
-    if is_cloud:
-        tmp_db = Path(tempfile.gettempdir()) / "researchlens_st.db"
-        return f"sqlite:///{tmp_db.resolve().as_posix()}"
-
-    candidate = _PROJECT_ROOT / "researchlens_st.db"
     try:
-        test_file = _PROJECT_ROOT / ".perm_check"
-        test_file.touch(exist_ok=True)
-        test_file.unlink(missing_ok=True)
-        return f"sqlite:///{candidate.resolve().as_posix()}"
-    except Exception:
+        for key, value in st.secrets.items():
+            if isinstance(value, (str, int, float, bool)):
+                os.environ.setdefault(key, str(value))
+    except FileNotFoundError:
+        pass
+
+    load_dotenv(_PROJECT_ROOT / "backend" / ".env")
+    load_dotenv(_PROJECT_ROOT / ".env")
+    if _enabled("RESEARCHLENS_DEMO"):
+        os.environ["LANGSMITH_TRACING"] = "false"
+        os.environ["LANGCHAIN_TRACING_V2"] = "false"
+        os.environ.setdefault("EMBEDDING_BACKEND", "local")
+        logging.getLogger("backend").setLevel(logging.WARNING)
+
+    if _is_cloud:
+        import tempfile
         tmp_db = Path(tempfile.gettempdir()) / "researchlens_st.db"
-        return f"sqlite:///{tmp_db.resolve().as_posix()}"
+        os.environ.setdefault("DATABASE_URL", f"sqlite:///{tmp_db.resolve().as_posix()}")
+        os.environ.setdefault("NLI_DEVICE", "cpu")
+        os.environ.setdefault("NLI_MODEL", "cross-encoder/nli-deberta-v3-small")
+        os.environ.setdefault("MAX_PDF_WORKERS", "4")
+        os.environ.setdefault("TORCH_NUM_THREADS", "2")
 
-os.environ["DATABASE_URL"] = _get_cloud_safe_db_url()
 
-# ── 3. Import Backend Configuration & Database ────────────────────────────────
+def _enabled(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("true", "yes", "1")
+
+
+_is_cloud = bool(os.getenv("STREAMLIT_SHARING_MODE") or
+                 os.getenv("HOSTNAME", "").startswith("streamlit") or Path("/mount/src").exists())
+if __name__ == "__main__":
+    st.set_page_config(page_title="ResearchLens", layout="wide", initial_sidebar_state="expanded")
+    _configure_streamlit()
+
+
 from backend.config import settings
 
 # Configure PyTorch threads: use os.cpu_count() capped at 2 on Streamlit Cloud, or settings.TORCH_NUM_THREADS
 try:
     import torch
-    _is_cloud = bool(os.getenv("STREAMLIT_SHARING_MODE") or os.getenv("HOSTNAME", "").startswith("streamlit"))
     _threads = min(os.cpu_count() or 1, 2) if _is_cloud else getattr(settings, "TORCH_NUM_THREADS", 2)
     torch.set_num_threads(max(1, _threads))
 except Exception:
@@ -149,7 +108,6 @@ except Exception:
 from backend.models.database import PaperRecord, ResearchJob, SessionLocal, create_tables, delete_investigation, fail_running_job, recover_interrupted_jobs
 from backend.models.schemas import (
     Citation,
-    CitationStatus,
     ResearchDepth,
     ResearchInvestigation,
     ResearchSource,
@@ -160,8 +118,6 @@ from backend.services.research_workflow import (
     run_research_pipeline,
 )
 
-# Default depth counts and worker limits follow backend.config.settings
-settings.MAX_PDF_WORKERS = 4
 
 # ── 4. Concurrency Guard & Model Caching ──────────────────────────────────────
 @st.cache_resource(show_spinner=False)
@@ -183,15 +139,6 @@ def init_database() -> bool:
 
 
 # ── 5. Helper Functions ────────────────────────────────────────────────────────
-
-def get_current_memory_mb() -> float:
-    """Return process RSS memory usage in MB."""
-    try:
-        proc = psutil.Process()
-        return round(proc.memory_info().rss / (1024 * 1024), 1)
-    except Exception:
-        return 0.0
-
 
 def render_verdict_badge(verdict: str) -> str:
     """Return styled HTML badge for NLI verdicts."""
@@ -398,7 +345,7 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
             authors_str = ", ".join(p.authors[:3]) + (" et al." if len(p.authors) > 3 else "")
             doi_link = f" [DOI](https://doi.org/{p.doi})" if p.doi else ""
             pdf_link = f" [PDF]({p.pdfUrl})" if p.pdfUrl else ""
-            lines.append(f"{idx}. **{p.title}** ({p.publicationYear}). {authors_str}. *{p.journalConference or p.source}*.{doi_link}{pdf_link}")
+            lines.append(f"{idx}. **{p.title}** ({p.publicationYear or 'year unavailable'}). {authors_str}. *{p.journalConference or p.source}*.{doi_link}{pdf_link}")
         lines.append("")
 
     if getattr(rep, "sources_consulted", None):
@@ -406,7 +353,7 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
         lines.append("")
         for p in rep.sources_consulted:
             authors_str = ", ".join(p.authors[:3]) + (" et al." if len(p.authors) > 3 else "")
-            lines.append(f"- **{p.title}** ({p.publicationYear}). {authors_str}. *{p.journalConference or p.source}*.")
+            lines.append(f"- **{p.title}** ({p.publicationYear or 'year unavailable'}). {authors_str}. *{p.journalConference or p.source}*.")
         lines.append("")
 
     if getattr(rep, "evidence_appendix", None):
@@ -477,11 +424,12 @@ def build_html_report(inv: ResearchInvestigation) -> str:
 
     # Format references
     references_html = ""
-    if rep.references:
+    cited = rep.cited_references or rep.references
+    if cited:
         refs = "".join([
-            f"<li><strong>{escape(r.title)}</strong> ({r.publicationYear}). {escape(', '.join(r.authors[:3]))}. "
+            f"<li><strong>{escape(r.title)}</strong> ({r.publicationYear or 'year unavailable'}). {escape(', '.join(r.authors[:3]))}. "
             f"<em>{escape(r.journalConference or r.source)}</em></li>"
-            for r in rep.references
+            for r in cited
         ])
         references_html = f"<h2>References</h2><ol>{refs}</ol>"
 
@@ -543,17 +491,7 @@ def build_html_report(inv: ResearchInvestigation) -> str:
 from backend.services.pdf_report import build_pdf_report  # noqa: E402
 
 
-# ── 6. Robust Pipeline Execution Thread ───────────────────────────────────────
-# Streamlit Execution Strategy:
-# - Streamlit script reruns from top-to-bottom on any widget change.
-# - Running heavy async AI pipelines directly on Streamlit's main script thread
-#   freezes the browser websocket and risks rerun interruptions.
-# - Running the pipeline in a background thread protected by _PIPELINE_LOCK allows:
-#   1. Clean async execution of run_research_pipeline in a dedicated event loop.
-#   2. Main thread polls SQLite state using st.status and a 0.8s sleep,
-#      reflecting pipeline steps live to the user.
-#   3. If the pipeline encounters an error or triggers the evidence gate,
-#      the exact status and failure reason are preserved and shown honestly.
+# A dedicated worker survives UI reruns. It never accesses Streamlit session state.
 def _run_pipeline_worker(job_id: str) -> None:
     """Worker function executed in background thread."""
     loop = asyncio.new_event_loop()
@@ -573,870 +511,467 @@ def _run_pipeline_worker(job_id: str) -> None:
         loop.close()
 
 
-# ── 7. Page Setup & Sidebar ───────────────────────────────────────────────────
+_EXAMPLE = "What is the Transformer architecture introduced in Attention Is All You Need?"
+_STATUS = {
+    "completed": "Complete",
+    "completed_with_warnings": "Complete with limitations",
+    "insufficient_evidence": "Insufficient evidence",
+    "generation_error": "Report withheld",
+    "failed": "Research stopped",
+    "in_progress": "In progress",
+}
 
-st.set_page_config(
-    page_title="ResearchLens - Autonomous Academic Synthesis",
-    page_icon=None,
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
 
-try:
-    init_database()
-except Exception:
-    logger.exception("Database initialization failed")
-    st.error("ResearchLens could not initialize its database.")
+def _authenticate() -> None:
+    import secrets
+
+    password = os.getenv("STREAMLIT_PASSWORD") or os.getenv("APP_PASSWORD")
+    if not password or not password.strip() or st.session_state.get("authenticated"):
+        return
+    st.title("ResearchLens")
+    with st.form("login", clear_on_submit=True):
+        entered = st.text_input("Workspace password", type="password")
+        if st.form_submit_button("Sign in", type="primary"):
+            if secrets.compare_digest(entered.strip().encode(), password.strip().encode()):
+                st.session_state.authenticated = True
+                st.rerun()
+            st.error("Incorrect password.")
     st.stop()
 
-# Custom Styling
-st.markdown(
-    """
-    <style>
-    .metric-card {
-        background-color: #1E293B;
-        border: 1px solid #334155;
-        border-radius: 8px;
-        padding: 12px 14px;
-        margin-bottom: 8px;
-        min-height: 84px;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-    }
-    .metric-value {
-        font-size: 1.35rem;
-        font-weight: 700;
-        color: #F8FAFC;
-        line-height: 1.2;
-    }
-    .metric-label {
-        font-size: 0.72rem;
-        color: #94A3B8;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        margin-bottom: 4px;
-        font-weight: 600;
-    }
-    .metric-badge {
-        display: inline-block;
-        padding: 3px 8px;
-        border-radius: 6px;
-        font-size: 0.75rem;
-        font-weight: 700;
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
-        width: fit-content;
-        line-height: 1.3;
-    }
-    .badge-status-completed {
-        background-color: rgba(16, 185, 129, 0.2);
-        color: #34D399;
-        border: 1px solid #059669;
-    }
-    .badge-status-completed_with_warnings {
-        background-color: rgba(245, 158, 11, 0.2);
-        color: #FBBF24;
-        border: 1px solid #D97706;
-    }
-    .badge-status-insufficient_evidence, .badge-status-failed {
-        background-color: rgba(239, 68, 68, 0.2);
-        color: #F87171;
-        border: 1px solid #DC2626;
-    }
-    .badge-status-in_progress {
-        background-color: rgba(59, 130, 246, 0.2);
-        color: #60A5FA;
-        border: 1px solid #2563EB;
-    }
-    .badge-conf-high {
-        background-color: rgba(16, 185, 129, 0.2);
-        color: #34D399;
-        border: 1px solid #059669;
-    }
-    .badge-conf-medium {
-        background-color: rgba(245, 158, 11, 0.2);
-        color: #FBBF24;
-        border: 1px solid #D97706;
-    }
-    .badge-conf-low {
-        background-color: rgba(239, 68, 68, 0.2);
-        color: #F87171;
-        border: 1px solid #DC2626;
-    }
-    .badge-conf-none {
-        background-color: rgba(107, 114, 128, 0.2);
-        color: #9CA3AF;
-        border: 1px solid #4B5563;
-    }
-    .stProgress > div > div > div > div {
-        background-color: #2563EB;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
 
-# ── Authentication Gate (Production Security) ─────────────────────────────────
-# When STREAMLIT_PASSWORD or APP_PASSWORD is set in st.secrets or environment,
-# require password verification before exposing investigation interface.
-_app_password = os.getenv("STREAMLIT_PASSWORD") or os.getenv("APP_PASSWORD")
-try:
-    if not _app_password and hasattr(st, "secrets") and "STREAMLIT_PASSWORD" in st.secrets:
-        _app_password = str(st.secrets["STREAMLIT_PASSWORD"])
-except Exception:
-    pass
-
-if _app_password and _app_password.strip():
-    import secrets as _secrets
-    if "authenticated" not in st.session_state:
-        st.session_state["authenticated"] = False
-
-    if not st.session_state["authenticated"]:
-        st.title("ResearchLens Access Control")
-        st.markdown("Please enter the security access token or password to enter the research workspace.")
-        pwd_input = st.text_input("Access Password", type="password", key="auth_password_input")
-        if st.button("Authenticate", type="primary"):
-            if _secrets.compare_digest(pwd_input.strip(), _app_password.strip()):
-                st.session_state["authenticated"] = True
-                st.success("Authentication successful.")
-                st.rerun()
-            else:
-                st.error("Invalid password. Access denied.")
-        st.stop()
-
-# ── Sidebar Controls ──────────────────────────────────────────────────────────
-with st.sidebar:
-    st.title("ResearchLens")
-    st.caption("Autonomous Academic Research Synthesis")
-    st.divider()
-
-    st.subheader("Investigation Parameters")
-    depth_choice = st.radio(
-        "Research Depth",
-        options=["Quick", "Standard", "Deep"],
-        index=0,
-        help=f"Quick analyzes up to {settings.DEPTH_COUNTS.get('Quick', 6)} papers, Standard up to {settings.DEPTH_COUNTS.get('Standard', 12)}, Deep up to {settings.DEPTH_COUNTS.get('Deep', 24)}.",
-    )
-
-    sources_selected = st.multiselect(
-        "Academic Sources",
-        options=["arXiv", "Semantic Scholar", "OpenAlex"],
-        default=["arXiv", "Semantic Scholar", "OpenAlex"],
-        help="Select academic repositories for concurrent paper retrieval.",
-    )
-
-    st.divider()
-
-    # Read-only active system configuration
-    st.subheader("Engine Configuration")
-    active_provider = settings.LLM_PROVIDER.title()
-    active_model = settings.GEMINI_MODEL if settings.LLM_PROVIDER.lower() == "gemini" else settings.OPENAI_MODEL
-    llm_ready = settings.is_llm_configured
-
-    st.markdown(f"**LLM Provider:** `{active_provider}` ({active_model})")
-    if llm_ready:
-        st.markdown("**LLM Status:** `Ready`")
-    else:
-        st.markdown("**LLM Status:** `Missing API Key`")
-
-    active_emb_backend = getattr(settings, "EMBEDDING_BACKEND", "auto").lower()
-    is_openai_emb = active_emb_backend in ("auto", "openai") and settings.is_openai_configured
-    emb_display = "text-embedding-3-small (OpenAI)" if is_openai_emb else f"{settings.EMBEDDING_MODEL.split('/')[-1]} (Local CPU)"
-
-    st.markdown(f"**NLI Model:** `{settings.NLI_MODEL.split('/')[-1]}`")
-    st.markdown(f"**Embedding:** `{emb_display}`")
-    st.markdown(f"**Inference Device:** `{settings.NLI_DEVICE.upper()}`")
-    st.markdown("**Orchestration:** `LangGraph State Machine (Self-Correcting Loop)`")
-
-    is_ls_active = bool(os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGCHAIN_API_KEY")) and (
-        os.getenv("LANGSMITH_TRACING", "").lower() in ("true", "1")
-        or os.getenv("LANGCHAIN_TRACING_V2", "").lower() in ("true", "1")
-    )
-    if is_ls_active:
-        ls_p = os.getenv("LANGSMITH_PROJECT", "researchlens")
-        st.markdown(
-            f"**LangSmith Tracing:** `Enabled` ([Dashboard ↗](https://smith.langchain.com))<br>"
-            f"<span style='font-size:0.78rem;color:#94A3B8;'>Project: <code>{ls_p}</code></span>",
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown("**LangSmith Tracing:** `Disabled`")
-
-    # Memory Usage Telemetry
-    mem_mb = get_current_memory_mb()
-    mem_color_hex = "#34D399" if mem_mb < 1800 else ("#FBBF24" if mem_mb < 2400 else "#F87171")
-    st.markdown(
-        f"**Process RAM:** <span style='color:{mem_color_hex};font-weight:600;'>{mem_mb:.1f} MB / 2700 MB</span>",
-        unsafe_allow_html=True,
-    )
-
-    st.divider()
-    st.info(
-        "**Notice:** Storage on Streamlit Community Cloud is ephemeral. Investigation history may be reset when the container hibernates."
-    )
+def _select_result(job_id=None, imported=None, *, sample=False) -> None:
+    st.session_state.current_job_id = job_id
+    st.session_state.imported = imported
+    st.session_state.is_sample = sample
+    st.session_state.pop("result_view", None)
+    st.session_state.pop("export_data", None)
 
 
-# ── 8. Main Application Interface ─────────────────────────────────────────────
+def _reset_question() -> None:
+    _select_result()
+    st.session_state.question = ""
+    st.session_state.upload_version = st.session_state.get("upload_version", 0) + 1
 
-# Navigation Tabs
-tab_research, tab_history = st.tabs([
-    "Research Workspace",
-    "Investigation History",
-])
 
-with tab_research:
-    st.header("Autonomous Academic Literature Synthesis")
-    st.markdown(
-        "Enter a research inquiry. ResearchLens retrieves open-access peer-reviewed papers, extracts verbatim passages from PDFs, "
-        "validates factual assertions with cross-encoder NLI, and generates a cited academic synthesis."
-    )
-
-    # Question Input
-    default_question = (
-        "Compare ReAct (Reasoning + Acting), chain-of-thought prompting, and tool-augmented language models "
-        "across reported benchmarks with attention to performance and failure modes."
-    )
-    question_input = st.text_area(
-        "Research Question",
-        value=st.session_state.get("prefill_question", default_question),
-        height=90,
-        max_chars=500,
-        placeholder="e.g. Compare ReAct (Reasoning + Acting), Chain-of-Thought prompting, and tool-augmented LLMs",
-        help="Be as specific as possible (10 to 500 characters). Mentioning key technical concepts, architectures, or domains yields better candidate retrieval.",
-    )
-
-    col_btn, col_clear = st.columns([3, 1])
-    with col_btn:
-        run_disabled = _PIPELINE_LOCK.locked()
-        run_clicked = st.button(
-            "Run Research Investigation",
-            type="primary",
-            use_container_width=True,
-            disabled=run_disabled,
-        )
-    with col_clear:
-        if st.button("Clear / Reset", use_container_width=True):
-            st.session_state.pop("current_job_id", None)
-            st.session_state.pop("loaded_export_investigation", None)
-            st.session_state.pop("prefill_question", None)
-            st.rerun()
-
-    with st.expander("Open Saved Investigation Export (.json)", expanded=False):
-        uploaded_export = st.file_uploader(
-            "Load an exported ResearchLens JSON file (including older exports) to inspect and download reports:",
-            type=["json"],
-            key="open_saved_export_json",
-        )
-        if uploaded_export is not None:
-            try:
-                loaded_export = load_exported_investigation(uploaded_export.getvalue())
-                st.session_state["loaded_export_investigation"] = loaded_export.model_dump()
-                st.session_state.pop("current_job_id", None)
-                st.success(f"Loaded investigation export '{loaded_export.id}'.")
-            except Exception as exc:
-                st.error(f"Could not parse exported investigation JSON: {exc}")
-
-    # ── Pipeline Execution Flow ───────────────────────────────────────────────
-    if run_clicked:
-        from backend.security import validate_research_query
-        is_valid, validation_err = validate_research_query(question_input)
-        if not is_valid:
-            st.error(f"❌ {validation_err}")
-            st.info("💡 **Tip:** ResearchLens is designed to analyze academic papers, scientific methodologies, algorithms, and literature reviews. Please ask a research-oriented question (e.g., *'What is the architecture of Transformer models?'* or *'Compare ReAct, Chain-of-Thought, and Tool-Augmented LLMs'*).")
-            st.stop()
-
-        if not settings.is_llm_configured:
-            st.error(
-                f"No API key configured for {settings.LLM_PROVIDER.title()}. "
-                f"Please add GEMINI_API_KEY or OPENAI_API_KEY in `.streamlit/secrets.toml` or environment variables."
+def _history() -> None:
+    shared = _enabled("RESEARCHLENS_SHARED_HISTORY") and not _enabled("RESEARCHLENS_DEMO")
+    st.subheader("Saved research" if shared else "This session")
+    ids = st.session_state.get("session_jobs", [])
+    if shared or ids:
+        with SessionLocal() as db:
+            query = db.query(ResearchJob.id, ResearchJob.question, ResearchJob.status, ResearchJob.created_at)
+            if not shared:
+                query = query.filter(ResearchJob.id.in_(ids))
+            rows = query.order_by(ResearchJob.created_at.desc()).limit(30).all()
+        if rows:
+            choices = {row.id: row for row in rows}
+            selected = st.selectbox(
+                "Previous questions", list(choices),
+                format_func=lambda k: f"{choices[k].created_at:%d %b %H:%M} · {choices[k].question[:75]}",
             )
-            st.stop()
+            row = choices[selected]
+            st.caption(_STATUS.get(row.status, "Unknown status"))
+            if st.button("Open report", use_container_width=True):
+                st.session_state.question = row.question
+                _select_result(job_id=selected)
+                st.rerun()
+            if row.status != "in_progress":
+                with st.expander("Remove from history"):
+                    if st.button("Delete this report permanently", key=f"delete-{selected}"):
+                        with SessionLocal() as db:
+                            job = db.get(ResearchJob, selected)
+                            if job and job.status != "in_progress":
+                                delete_investigation(db, job)
+                        if selected == st.session_state.get("current_job_id"):
+                            _reset_question()
+                        st.session_state.session_jobs = [i for i in ids if i != selected]
+                        st.rerun()
+    else:
+        st.caption("Your reports will appear here. Save a JSON copy to reopen a report in a new session.")
 
-        if not sources_selected:
-            st.error("Please select at least one academic source in the sidebar.")
-            st.stop()
-
-        if not _PIPELINE_LOCK.acquire(blocking=False):
-            st.warning("Another research investigation is currently executing in memory. Please wait for it to complete.")
-            st.stop()
-
-        new_job_id = None
-        try:
-            with SessionLocal() as db_init:
-                job = create_research_job(db_init, question_input, depth_choice, sources_selected, prefix="st")
-                new_job_id = job.id
-                pipeline_defs = job.get_pipeline()
-
-            def _guarded_worker():
-                try:
-                    _run_pipeline_worker(new_job_id)
-                finally:
-                    _PIPELINE_LOCK.release()
-
-            worker_thread = threading.Thread(target=_guarded_worker, daemon=True)
-            worker_thread.start()
-        except Exception:
-            _PIPELINE_LOCK.release()
-            logger.exception("Could not start the Streamlit research worker")
-            if new_job_id is not None:
-                with SessionLocal.begin() as db:
-                    fail_running_job(db, new_job_id, "The research worker could not start.")
-            st.error("The research worker could not start. Please retry.")
-            st.stop()
-
-        st.session_state["current_job_id"] = new_job_id
-
-        # Poll status with st.status
-        with st.status("Conducting Autonomous Research Investigation...", expanded=True) as status_box:
-            step_container = st.empty()
-            progress_bar = st.progress(0.0)
-
-            total_steps = len(pipeline_defs)
-            start_poll_time = time.time()
-
-            while True:
-                time.sleep(0.25)
-
-                db_poll = SessionLocal()
-                try:
-                    current_job = db_poll.query(ResearchJob).filter(ResearchJob.id == new_job_id).first()
-                    if not current_job:
-                        break
-
-                    current_pipeline = current_job.get_pipeline()
-                    current_status = current_job.status
-                    current_stats = current_job.get_stage_stats()
-                finally:
-                    db_poll.close()
-
-                # Calculate progress and format step UI
-                completed_count = sum(1 for s in current_pipeline if s.get("status") == "completed")
-                active_step = next((s for s in current_pipeline if s.get("status") == "active"), None)
-
-                progress_val = min(1.0, (completed_count + (0.5 if active_step else 0.0)) / total_steps)
-                progress_bar.progress(progress_val)
-
-                # Format step progress view
-                lines = []
-                for s in current_pipeline:
-                    s_id = s.get("id")
-                    s_name = s.get("name")
-                    s_status = s.get("status")
-                    s_desc = s.get("description", "")
-
-                    if s_status == "completed":
-                        lines.append(f"[Completed] **{s_name}**")
-                    elif s_status == "active":
-                        lines.append(f"[In Progress] **{s_name}**: *{s_desc}*")
-                    elif s_status == "failed":
-                        lines.append(f"[Failed] **{s_name}**")
-                    else:
-                        lines.append(f"[Pending] **{s_name}**")
-
-                step_container.markdown("\n\n".join(lines))
-
-                # Check completion conditions
-                if current_status in ("completed", "completed_with_warnings"):
-                    dur = int(time.time() - start_poll_time)
-                    status_box.update(
-                        label=f"Research Investigation Completed in {dur}s!",
-                        state="complete",
-                        expanded=False,
-                    )
-                    st.session_state["current_job_id"] = new_job_id
-                    break
-                elif current_status == "insufficient_evidence":
-                    status_box.update(
-                        label="Investigation Completed: Insufficient Corroborating Evidence",
-                        state="error",
-                        expanded=True,
-                    )
-                    st.session_state["current_job_id"] = new_job_id
-                    break
-                elif current_status in ("failed", "generation_error"):
-                    fail_msg = current_job.failure_reason or current_job.error_message or "Unknown failure"
-                    status_box.update(
-                        label=f"Pipeline Execution Failed: {fail_msg}",
-                        state="error",
-                        expanded=True,
-                    )
-                    st.session_state["current_job_id"] = new_job_id
-                    break
-
-                # Safety check if thread finished or died with any non-handled status
-                if not worker_thread.is_alive():
-                    status_box.update(
-                        label=f"Investigation Finished ({current_status})",
-                        state="complete" if current_status in ("completed", "completed_with_warnings") else "error",
-                        expanded=True,
-                    )
-                    st.session_state["current_job_id"] = new_job_id
-                    break
-
+    sample = _PROJECT_ROOT / "demo" / "transformer.json"
+    if sample.is_file() and st.button("Open sample report", use_container_width=True):
+        example = load_exported_investigation(sample.read_bytes())
+        st.session_state.question = example.question
+        _select_result(imported=example, sample=True)
         st.rerun()
 
-    # ── Display Active Investigation Results ──────────────────────────────────
-    active_job_id = st.session_state.get("current_job_id")
-    loaded_export_data = st.session_state.get("loaded_export_investigation")
-    if active_job_id or loaded_export_data:
-        investigation = None
-        if loaded_export_data and not active_job_id:
+    with st.expander("Import a report"):
+        version = st.session_state.get("upload_version", 0)
+        upload = st.file_uploader("ResearchLens JSON file", type=["json"], key=f"upload-{version}")
+        if upload is not None and st.button("Open file"):
             try:
-                investigation = load_exported_investigation(loaded_export_data)
-            except Exception:
-                investigation = None
-        else:
-            db_view = SessionLocal()
-            job_record = None
-            try:
-                if recover_interrupted_jobs(db_view, active_job_id):
-                    db_view.commit()
-                job_record = db_view.query(ResearchJob).filter(ResearchJob.id == active_job_id).first()
-                if job_record:
-                    investigation = job_to_investigation(job_record)
-                else:
-                    investigation = None
-            finally:
-                db_view.close()
-
-        if not investigation:
-            st.error(f"Investigation record '{active_job_id or 'uploaded export'}' could not be loaded.")
-        else:
-            st.divider()
-
-            # Investigation Header Banner
-            def _status_badge_info(status: str) -> tuple[str, str]:
-                s = (status or "").lower()
-                mapping = {
-                    "completed": ("COMPLETED", "badge-status-completed"),
-                    "completed_with_warnings": ("VERIFIED (WARNS)", "badge-status-completed_with_warnings"),
-                    "insufficient_evidence": ("INSUFFICIENT", "badge-status-insufficient_evidence"),
-                    "generation_error": ("GEN ERROR", "badge-status-failed"),
-                    "failed": ("FAILED", "badge-status-failed"),
-                    "in_progress": ("IN PROGRESS", "badge-status-in_progress"),
-                }
-                return mapping.get(s, (status.upper().replace("_", " "), "badge-status-in_progress"))
-
-            def _conf_badge_info(conf: str) -> tuple[str, str]:
-                c = (conf or "NONE").upper()
-                mapping = {
-                    "HIGH": ("HIGH", "badge-conf-high"),
-                    "MEDIUM": ("MEDIUM", "badge-conf-medium"),
-                    "LOW": ("LOW", "badge-conf-low"),
-                    "NONE": ("NONE", "badge-conf-none"),
-                }
-                return mapping.get(c, (c, "badge-conf-none"))
-
-            status_text, status_cls = _status_badge_info(investigation.status)
-            conf_text, conf_cls = _conf_badge_info(investigation.research_confidence)
-
-            st.markdown(f"### Investigation: *{investigation.question}*")
-
-            # Metrics Row
-            m1, m2, m3, m4, m5 = st.columns(5)
-            with m1:
-                st.markdown(
-                    f'<div class="metric-card"><div class="metric-label">Status</div><div><span class="metric-badge {status_cls}">{status_text}</span></div></div>',
-                    unsafe_allow_html=True,
-                )
-            with m2:
-                st.markdown(
-                    f'<div class="metric-card"><div class="metric-label">Confidence</div><div><span class="metric-badge {conf_cls}">{conf_text}</span></div></div>',
-                    unsafe_allow_html=True,
-                )
-            with m3:
-                st.markdown(
-                    f'<div class="metric-card"><div class="metric-label">Citation Integrity</div><div class="metric-value">{escape(_format_integrity_display(investigation))}</div></div>',
-                    unsafe_allow_html=True,
-                )
-            with m4:
-                st.markdown(
-                    f'<div class="metric-card"><div class="metric-label">Verified Claims</div><div class="metric-value">{investigation.verifiedClaims} <span style="font-size:0.95rem;color:#94A3B8;font-weight:400;margin-left:4px;">/ {investigation.evidenceItems}</span></div></div>',
-                    unsafe_allow_html=True,
-                )
-            with m5:
-                st.markdown(
-                    f'<div class="metric-card"><div class="metric-label">Papers / Passages</div><div class="metric-value">{investigation.papersAnalyzed} <span style="font-size:0.95rem;color:#94A3B8;font-weight:400;margin-left:4px;">/ {investigation.passages_total}</span></div></div>',
-                    unsafe_allow_html=True,
-                )
-
-            # ── Detailed Result Tabs ──────────────────────────────────────────
-            res_tab_report, res_tab_audit, res_tab_papers, res_tab_diag = st.tabs([
-                "Synthesized Report",
-                "Citation & Claim Audit",
-                "Ingested Papers & Passages",
-                "Pipeline Diagnostics",
-            ])
-
-            # Tab 1: Synthesized Report
-            with res_tab_report:
-                if investigation.report:
-                    rep = investigation.report
-
-                    # Download Action Bar (Top) with caching per job id and updatedAt
-                    export_cache_key = f"export_{investigation.id}_{investigation.updatedAt or ''}"
-                    if export_cache_key in st.session_state:
-                        cached_exp = st.session_state[export_cache_key]
-                        pdf_report = cached_exp["pdf"]
-                        md_report = cached_exp["md"]
-                        html_report = cached_exp["html"]
-                        json_investigation = cached_exp["json"]
-                    else:
-                        pdf_report = build_pdf_report(investigation)
-                        md_report = build_markdown_report(investigation)
-                        html_report = build_html_report(investigation)
-                        json_investigation = json.dumps(investigation.model_dump(), indent=2)
-                        st.session_state[export_cache_key] = {
-                            "pdf": pdf_report,
-                            "md": md_report,
-                            "html": html_report,
-                            "json": json_investigation,
-                        }
-
-                    top_d1, top_d2, top_d3, top_d4 = st.columns(4)
-                    with top_d1:
-                        st.download_button(
-                            label="Download PDF (.pdf)",
-                            data=pdf_report,
-                            file_name=f"research_report_{investigation.id}.pdf",
-                            mime="application/pdf",
-                            key="dl_top_pdf",
-                            use_container_width=True,
-                        )
-                    with top_d2:
-                        st.download_button(
-                            label="Download Markdown (.md)",
-                            data=md_report,
-                            file_name=f"research_report_{investigation.id}.md",
-                            mime="text/markdown",
-                            key="dl_top_md",
-                            use_container_width=True,
-                        )
-                    with top_d3:
-                        st.download_button(
-                            label="Download HTML (.html)",
-                            data=html_report,
-                            file_name=f"research_report_{investigation.id}.html",
-                            mime="text/html",
-                            key="dl_top_html",
-                            use_container_width=True,
-                        )
-                    with top_d4:
-                        st.download_button(
-                            label="Download JSON (.json)",
-                            data=json_investigation,
-                            file_name=f"investigation_{investigation.id}.json",
-                            mime="application/json",
-                            key="dl_top_json",
-                            use_container_width=True,
-                        )
-
-                    st.divider()
-
-                    # Executive Summary
-                    st.subheader("Executive Summary")
-                    st.markdown(rep.executiveSummary)
-                    if rep.research_coverage:
-                        st.caption(rep.research_coverage)
-                    if any(cov.dimensions for cov in rep.objective_coverage.values()):
-                        from backend.services.evidence import DIMENSION_LABELS
-
-                        st.subheader("Required Evidence Coverage")
-                        st.dataframe([
-                            {"Objective": cov.label, "Dimension": DIMENSION_LABELS.get(dim, dim), "Status": value.status}
-                            for cov in rep.objective_coverage.values() for dim, value in cov.dimensions.items()
-                        ], use_container_width=True)
-
-                    # Literature Inventory & Evidence-Backed Method Comparison
-                    if rep.comparisonTable:
-                        st.subheader("Literature Inventory")
-                        table_data = []
-                        for row in rep.comparisonTable:
-                            table_data.append({
-                                "Paper / Model": row.title or row.model,
-                                "Year": row.year or "Not extracted",
-                                "Venue": row.venue or "Not extracted",
-                                "Citations": row.citationCount or "—",
-                            })
-                        st.dataframe(table_data, use_container_width=True)
-
-                    if getattr(rep, "method_comparison", None):
-                        st.subheader("Evidence-Backed Method Comparison")
-                        mc_rows = [
-                            {
-                                "Method / Objective": m.method,
-                                "Mechanism": m.mechanism,
-                                "Reported Performance": m.reported_result,
-                                "External Tools": m.external_tools,
-                                "Failure Modes": m.failure_modes,
-                                "Benchmark Scope": m.benchmark,
-                                "Limitations": getattr(m, "limitations", "Not established"),
-                                "Source Type": m.source_type,
-                                "Citations": m.citation_id,
-                            }
-                            for m in rep.method_comparison
-                        ]
-                        st.dataframe(mc_rows, use_container_width=True)
-
-                    # Findings Sections
-                    if rep.findings:
-                        st.subheader("Detailed Findings")
-                        for sec in rep.findings:
-                            with st.expander(sec.sectionTitle, expanded=True):
-                                for p_idx, para in enumerate(sec.paragraphs):
-                                    st.markdown(para.text)
-                                    if para.citations:
-                                        cite_badges = []
-                                        for c in para.citations:
-                                            badge_color = "#065F46" if c.status == CitationStatus.VERIFIED else "#92400E"
-                                            b_lbl = f"[{c.badgeNumber}]" if (getattr(c, "badgeNumber", 0) or 0) > 0 else "[Unresolved citation]"
-                                            cite_badges.append(
-                                                f"<span style='background-color:{badge_color};color:#FFF;padding:2px 6px;border-radius:4px;font-size:0.75rem;'>"
-                                                f"{b_lbl} {escape(c.paperTitle)} ({escape(_format_citation_location(c))})</span>"
-                                            )
-                                        st.markdown(" ".join(cite_badges), unsafe_allow_html=True)
-
-                    # Limitations & Conclusion
-                    if rep.limitations:
-                        st.subheader("Limitations")
-                        for lim in rep.limitations:
-                            st.markdown(f"- {lim}")
-
-                    if rep.conclusion:
-                        st.subheader("Conclusion")
-                        st.markdown(rep.conclusion)
-
-                    # References vs Sources Consulted
-                    cited_refs = getattr(rep, "cited_references", None) or rep.references
-                    if cited_refs:
-                        st.subheader("References (Cited)")
-                        for idx, ref in enumerate(cited_refs, 1):
-                            authors_fmt = ", ".join(ref.authors[:3]) + (" et al." if len(ref.authors) > 3 else "")
-                            ext_link = ref.pdfUrl or (f"https://doi.org/{ref.doi}" if ref.doi else "")
-                            link_md = f" [[Link]({ext_link})]" if ext_link else ""
-                            st.markdown(
-                                f"{idx}. **{ref.title}** ({ref.publicationYear}). {authors_fmt}. *{ref.journalConference or ref.source}*.{link_md}"
-                            )
-
-                    if getattr(rep, "sources_consulted", None):
-                        with st.expander(f"Sources Consulted ({len(rep.sources_consulted)} uncited background papers)", expanded=False):
-                            for ref in rep.sources_consulted:
-                                authors_fmt = ", ".join(ref.authors[:3]) + (" et al." if len(ref.authors) > 3 else "")
-                                st.markdown(f"- **{ref.title}** ({ref.publicationYear}). {authors_fmt}. *{ref.journalConference or ref.source}*.")
-
-                    if getattr(rep, "evidence_appendix", None):
-                        with st.expander(f"Evidence Appendix ({len(rep.evidence_appendix)} traceable claims)", expanded=False):
-                            st.dataframe([e.model_dump() for e in rep.evidence_appendix], use_container_width=True)
-
-                    # Downloads
-                    st.divider()
-                    st.subheader("Export & Download Report")
-                    down_col1, down_col2, down_col3, down_col4 = st.columns(4)
-                    with down_col1:
-                        st.download_button(
-                            label="Download PDF (.pdf)",
-                            data=pdf_report,
-                            file_name=f"research_report_{investigation.id}.pdf",
-                            mime="application/pdf",
-                            key="dl_bot_pdf",
-                            use_container_width=True,
-                        )
-                    with down_col2:
-                        st.download_button(
-                            label="Download Markdown (.md)",
-                            data=md_report,
-                            file_name=f"research_report_{investigation.id}.md",
-                            mime="text/markdown",
-                            key="dl_bot_md",
-                            use_container_width=True,
-                        )
-                    with down_col3:
-                        st.download_button(
-                            label="Download HTML (.html)",
-                            data=html_report,
-                            file_name=f"research_report_{investigation.id}.html",
-                            mime="text/html",
-                            key="dl_bot_html",
-                            use_container_width=True,
-                        )
-                    with down_col4:
-                        st.download_button(
-                            label="Download JSON (.json)",
-                            data=json_investigation,
-                            file_name=f"investigation_{investigation.id}.json",
-                            mime="application/json",
-                            key="dl_bot_json",
-                            use_container_width=True,
-                        )
-                else:
-                    st.info("No synthesized report was generated for this investigation.")
-
-            # Tab 2: Citation & Claim Audit
-            with res_tab_audit:
-                st.subheader("Neural NLI Claim Verification Audit")
-                st.markdown(
-                    "Every factual claim is evaluated against source paper passages using **DeBERTa-v3** cross-encoder NLI. "
-                    "Claims that fail empirical corroboration are strictly marked as unsupported or filtered."
-                )
-
-                # Collect citations across report
-                all_citations: List[Citation] = []
-                if investigation.report and investigation.report.findings:
-                    for sec in investigation.report.findings:
-                        for p in sec.paragraphs:
-                            all_citations.extend(p.citations)
-
-                if all_citations:
-                    for cite in all_citations:
-                        badge_html = render_verdict_badge(cite.status.value)
-                        b_lbl = f"[{cite.badgeNumber}]" if (getattr(cite, "badgeNumber", 0) or 0) > 0 else "[Unresolved citation]"
-                        with st.expander(f"Citation {b_lbl}: {cite.claim[:90]}...", expanded=False):
-                            st.markdown(f"**Assertion:** {cite.claim}")
-                            st.markdown(f"**Verdict:** {badge_html}", unsafe_allow_html=True)
-                            st.markdown(f"**Source Paper:** *{cite.paperTitle}* ({cite.year}) — {_format_citation_location(cite)}")
-                            st.markdown("**Verbatim Source Passage:**")
-                            st.info(f'"{cite.passage}"')
-
-                            if cite.atomicClaims:
-                                st.markdown("**Decomposed Atomic Assertions:**")
-                                for a in cite.atomicClaims:
-                                    a_badge = render_verdict_badge(a.verdict.value)
-                                    st.markdown(
-                                        f"- {a_badge} **Assertion:** {escape(a.atomicClaim)} *(Confidence: {a.confidence:.2f})*\n"
-                                        f"  - *Matched Premise:* \"{escape(a.matchedSentence)}\"",
-                                        unsafe_allow_html=True,
-                                    )
-                else:
-                    st.info("No inline citations were found in the report.")
-
-            # Tab 3: Ingested Papers & Passages
-            with res_tab_papers:
-                st.subheader("Retrieved Scholarly Literature")
-                db_p = SessionLocal()
-                try:
-                    paper_recs = db_p.query(PaperRecord).filter(PaperRecord.job_id == active_job_id).all()
-                    if paper_recs:
-                        for idx, prec in enumerate(paper_recs, 1):
-                            authors = prec.get_authors()
-                            passages = prec.get_passages()
-                            authors_disp = ", ".join(authors[:3]) + (" et al." if len(authors) > 3 else "")
-
-                            with st.expander(f"{idx}. {prec.title} ({prec.publication_year or 2024})"):
-                                st.markdown(f"**Authors:** {authors_disp}")
-                                st.markdown(f"**Source Repository:** `{prec.source or 'arXiv'}`")
-                                if prec.doi:
-                                    st.markdown(f"**DOI:** [{prec.doi}](https://doi.org/{prec.doi})")
-                                if prec.pdf_url:
-                                    st.markdown(f"**PDF:** [Direct Link]({prec.pdf_url})")
-                                if prec.abstract:
-                                    st.markdown(f"**Abstract:** {prec.abstract}")
-
-                                st.markdown(f"**Extracted Passages ({len(passages)}):**")
-                                for p_idx, pass_item in enumerate(passages[:5], 1):
-                                    st.text(f"Passage {p_idx} (Page {pass_item.get('page', 1)}): {pass_item.get('text', '')[:250]}...")
-                                if len(passages) > 5:
-                                    st.caption(f"... and {len(passages) - 5} additional windowed passages.")
-                    else:
-                        st.info("No individual paper records were persisted for this job.")
-                finally:
-                    db_p.close()
-
-            # Tab 4: Diagnostics
-            with res_tab_diag:
-                st.subheader("Pipeline Stage Diagnostics & Execution Trace")
-
-                if investigation.debug:
-                    dbg = investigation.debug
-                    st.markdown("**Retrieval & Evidence Funnel:**")
-                    f_col1, f_col2, f_col3, f_col4, f_col5, f_col6, f_col7 = st.columns(7)
-                    with f_col1:
-                        st.metric("1. Discovered", dbg.get("papers_discovered", "-"))
-                    with f_col2:
-                        st.metric("2. Unique", dbg.get("unique_papers", "-"))
-                    with f_col3:
-                        st.metric("3. Relevant", dbg.get("relevant_papers", "-"))
-                    with f_col4:
-                        st.metric("4. Full-Text", dbg.get("full_text_papers", "-"))
-                    with f_col5:
-                        passages_val = getattr(investigation, "passages_total", None) or getattr(investigation, "passagesTotal", None) or dbg.get("passages_total", "-")
-                        st.metric("5. Passages", passages_val)
-                    with f_col6:
-                        st.metric("6. Ev-Bearing", dbg.get("evidence_bearing_papers", "-"))
-                    with f_col7:
-                        st.metric("7. Verified", dbg.get("verified_claims", "-"))
-                    st.divider()
-
-                if investigation.stage_stats:
-                    stat_rows = []
-                    for st_item in investigation.stage_stats:
-                        stat_rows.append({
-                            "Stage": st_item.name,
-                            "Duration (ms)": st_item.duration_ms,
-                            "Duration (s)": round(st_item.duration_ms / 1000.0, 2),
-                            "In Count": st_item.in_count,
-                            "Out Count": st_item.out_count,
-                            "Error": st_item.error or "None",
-                        })
-                    st.dataframe(stat_rows, use_container_width=True)
-
-                if investigation.debug:
-                    st.markdown("**Query Plan & Strategy:**")
-                    st.json(investigation.debug.get("plan", {}))
+                imported = load_exported_investigation(upload.getvalue())
+            except (ValueError, TypeError, AttributeError):
+                st.error("This file could not be opened. Choose a ResearchLens JSON export.")
+            else:
+                st.session_state.question = imported.question
+                _select_result(imported=imported)
+                st.session_state.upload_version = version + 1
+                st.rerun()
 
 
-# ── 9. Investigation History Tab ─────────────────────────────────────────────
-with tab_history:
-    st.header("Investigation History")
+def _start_job(question: str, depth: str, sources: list[str]) -> None:
+    from backend.security import validate_research_query
 
-    db_h = SessionLocal()
+    valid, error = validate_research_query(question)
+    if not valid:
+        st.error(error)
+        st.stop()
+    if not sources:
+        st.error("Select at least one academic source.")
+        st.stop()
+    if not _PIPELINE_LOCK.acquire(blocking=False):
+        st.warning("Another report is being prepared. Please try again shortly.")
+        return
+
+    job_id = None
     try:
-        if recover_interrupted_jobs(db_h):
-            db_h.commit()
-        all_jobs = db_h.query(ResearchJob).order_by(ResearchJob.created_at.desc()).limit(30).all()
-        if not all_jobs:
-            st.info("No past research investigations found in the database.")
-        else:
-            job_rows = []
-            for j in all_jobs:
-                job_rows.append({
-                    "Job ID": j.id,
-                    "Question": j.question,
-                    "Depth": j.depth,
-                    "Status": j.status,
-                    "Verified Claims": j.verified_claims,
-                    "Citation Coverage": f"{j.citation_coverage}%",
-                    "Created At": j.created_at.strftime("%Y-%m-%d %H:%M:%S") if j.created_at else "",
-                })
+        with SessionLocal() as db:
+            job_id = create_research_job(db, question, depth, sources, prefix="st").id
 
-            st.dataframe(job_rows, use_container_width=True)
+        def worker():
+            try:
+                _run_pipeline_worker(job_id)
+            finally:
+                _PIPELINE_LOCK.release()
 
-            # Reopen job selector
-            job_ids = [j.id for j in all_jobs]
-            job_map = {j.id: j.question for j in all_jobs}
-            selected_job_to_load = st.selectbox(
-                "Select an investigation to open in Workspace:",
-                options=job_ids,
-                format_func=lambda x: f"{x} — {job_map[x][:70]}...",
-            )
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception:
+        _PIPELINE_LOCK.release()
+        logger.exception("Could not start research worker")
+        if job_id:
+            with SessionLocal.begin() as db:
+                fail_running_job(db, job_id, "The research worker could not start.")
+        st.error("Research could not start. Please retry.")
+        return
+    st.session_state.session_jobs = [job_id, *st.session_state.get("session_jobs", [])][:30]
+    _select_result(job_id=job_id)
+    st.rerun()
 
-            col_load, col_del = st.columns([2, 1])
-            with col_load:
-                if st.button("Load Selected Investigation", type="primary", use_container_width=True):
-                    st.session_state["current_job_id"] = selected_job_to_load
-                    st.session_state.pop("loaded_export_investigation", None)
+
+def _read_result(job_id: str) -> ResearchInvestigation | None:
+    # Read only progress fields until the report is ready. Resume after any rerun.
+    progress = st.empty()
+    last_check = 0.0
+    was_running = False
+    while True:
+        with SessionLocal() as db:
+            if time.monotonic() - last_check >= 30:
+                if recover_interrupted_jobs(db, job_id):
+                    db.commit()
+                last_check = time.monotonic()
+            row = db.query(ResearchJob.status, ResearchJob.pipeline_json, ResearchJob.created_at).filter_by(id=job_id).first()
+            if row is None:
+                return None
+            if row.status != "in_progress":
+                if was_running:
                     st.rerun()
+                job = db.get(ResearchJob, job_id)
+                return job_to_investigation(job) if job else None
 
-            with col_del:
-                if st.button("Delete Selected Job", use_container_width=True):
-                    job_to_del = db_h.query(ResearchJob).filter(ResearchJob.id == selected_job_to_load).first()
-                    if job_to_del and job_to_del.status == "in_progress":
-                        st.warning("Wait for the investigation to finish before deleting it.")
-                    elif job_to_del:
-                        delete_investigation(db_h, job_to_del)
-                        if st.session_state.get("current_job_id") == selected_job_to_load:
-                            st.session_state.pop("current_job_id", None)
-                        st.success(f"Deleted job {selected_job_to_load}")
-                        st.rerun()
-    finally:
-        db_h.close()
+        was_running = True
+        steps = json.loads(row.pipeline_json or "[]")
+        active = next((s for s in steps if s["status"] == "active"), {})
+        labels = {
+            "step-1": "Planning the search",
+            "step-2": "Searching academic sources",
+            "step-3": "Ranking papers and reading full text",
+            "step-4": "Reading papers",
+            "step-5": "Indexing passages",
+            "step-6": "Checking claims and preparing the report",
+            "step-7": "Reviewing the final citations",
+        }
+        done = sum(s["status"] == "completed" for s in steps)
+        label = labels.get(active.get("id"), "Preparing the report")
+        started = row.created_at
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds()))
+        progress.progress(min(0.98, (done + 0.5) / max(1, len(steps))), text=f"{label} · {elapsed}s")
+        time.sleep(0.5)
+
+
+def _render_report(inv: ResearchInvestigation) -> None:
+    rep = inv.report
+    st.subheader("Summary")
+    st.markdown(rep.executiveSummary)
+    if rep.research_coverage:
+        st.caption(rep.research_coverage)
+
+    gaps = [t.user_facing_gap or t.description for t in rep.missing_requirement_traces if t.status != "satisfied"]
+    if gaps:
+        st.subheader("Evidence gaps")
+        for gap in dict.fromkeys(gaps):
+            st.markdown(f"- {gap}")
+
+    if len(rep.method_comparison) > 1:
+        st.subheader("Method comparison")
+        st.dataframe([{
+            "Method": m.method, "Mechanism": m.mechanism, "Reported result": m.reported_result,
+            "Tools": m.external_tools, "Failure modes": m.failure_modes, "Benchmark": m.benchmark,
+            "Limitations": m.limitations, "Source": m.source_type, "Citations": m.citation_id,
+        } for m in rep.method_comparison], hide_index=True)
+
+    if rep.findings:
+        st.subheader("Findings")
+        for section in rep.findings:
+            with st.expander(section.sectionTitle, expanded=True):
+                for para in section.paragraphs:
+                    st.markdown(para.text)
+                    sources = dict.fromkeys(
+                        f"[{c.badgeNumber if c.badgeNumber > 0 else '?'}] {c.paperTitle} · {_format_citation_location(c)}"
+                        for c in para.citations
+                    )
+                    for source in sources:
+                        st.caption(source)
+
+    shown = set(rep.retrieval_warnings + inv.retrieval_warnings)
+    limits = [line for line in rep.limitations if line not in shown and not line.startswith("Retrieval & Evidence Funnel:")]
+    if limits:
+        st.subheader("Limitations")
+        for line in dict.fromkeys(limits):
+            st.markdown(f"- {line}")
+    if rep.conclusion:
+        st.subheader("Conclusion")
+        st.markdown(rep.conclusion)
+    references = rep.cited_references or rep.references
+    if references:
+        st.subheader("Cited references" if rep.cited_references else "References")
+        for idx, ref in enumerate(references, 1):
+            authors = ", ".join(ref.authors[:3]) + (" et al." if len(ref.authors) > 3 else "")
+            link = ref.pdfUrl or (f"https://doi.org/{ref.doi}" if ref.doi else "")
+            st.markdown(f"{idx}. **{ref.title}** ({ref.publicationYear or 'Year unavailable'}). {authors}")
+            if link.startswith(("https://", "http://")):
+                st.link_button("Read paper", link)
+
+
+def _render_evidence(inv: ResearchInvestigation) -> None:
+    from backend.services.evidence import DIMENSION_LABELS
+
+    rep = inv.report
+    if any(c.dimensions for c in rep.objective_coverage.values()):
+        st.subheader("Evidence coverage")
+        st.dataframe([
+            {"Objective": cov.label, "Dimension": DIMENSION_LABELS.get(key, key), "Status": value.status}
+            for cov in rep.objective_coverage.values() for key, value in cov.dimensions.items()
+        ], hide_index=True)
+
+    st.subheader("Citation checks")
+    citations = {c.id: c for sec in rep.findings for para in sec.paragraphs for c in para.citations}
+    for cite in citations.values():
+        badge = cite.badgeNumber if cite.badgeNumber > 0 else "?"
+        with st.expander(f"[{badge}] {cite.claim[:100]}"):
+            st.markdown(render_verdict_badge(cite.status.value), unsafe_allow_html=True)
+            st.write(cite.claim)
+            st.caption(f"{cite.paperTitle} · {_format_citation_location(cite)}")
+            st.info(cite.passage)
+            for atom in cite.atomicClaims or []:
+                st.write(atom.atomicClaim)
+                st.caption(f"{atom.verdict.value.title()} · {atom.confidence:.0%} · {atom.matchedSentence}")
+    if rep.evidence_appendix:
+        st.subheader("Source passages")
+        st.dataframe([{
+            "Citation": e.citation, "Claim": e.claim, "Paper": e.paper_title,
+            "Location": e.page_or_source, "Quotation": e.quote,
+        } for e in rep.evidence_appendix], hide_index=True)
+    elif not citations:
+        st.info("This report contains no inline citations.")
+
+
+def _render_papers(inv: ResearchInvestigation, job_id: str | None) -> None:
+    st.subheader("Research papers")
+    rep = inv.report
+    if len(rep.method_comparison) == 1:
+        details = rep.method_comparison[0]
+        with st.expander(f"Method details · {details.method}"):
+            for field in ("mechanism", "reported_result", "benchmark", "external_tools", "failure_modes", "limitations"):
+                st.write(f"**{field.replace('_', ' ').capitalize()}**")
+                st.write(getattr(details, field))
+    if rep.comparisonTable:
+        st.dataframe([{
+            "Paper": row.title or row.model, "Year": row.year or "Unknown",
+            "Venue": row.venue or "Unknown", "Citations": row.citationCount or "—",
+        } for row in rep.comparisonTable], hide_index=True)
+    if rep.sources_consulted:
+        with st.expander(f"Background reading ({len(rep.sources_consulted)} uncited papers)"):
+            for ref in rep.sources_consulted:
+                st.markdown(f"- {ref.title} ({ref.publicationYear or 'Year unavailable'})")
+    if not job_id:
+        st.caption("This imported report only includes the material saved in the export.")
+        return
+    with SessionLocal() as db:
+        records = db.query(PaperRecord).filter_by(job_id=job_id).all()
+        for paper in records:
+            with st.expander(paper.title):
+                st.caption(" · ".join(filter(None, [paper.source, str(paper.publication_year or ""), ", ".join(paper.get_authors()[:3])])))
+                if paper.pdf_url and paper.pdf_url.startswith(("https://", "http://")):
+                    st.link_button("Open PDF", paper.pdf_url)
+                if paper.abstract:
+                    st.write(paper.abstract)
+                passages = paper.get_passages()
+                st.caption(f"{len(passages)} extracted passages")
+                for passage in passages[:5]:
+                    label = f"Page {passage['page']}" if passage.get("page") else "Abstract"
+                    st.write(f"{label} · {passage.get('text', '')[:400]}")
+
+
+def _export_json(inv: ResearchInvestigation) -> str:
+    # Keep the audited report and its sources. Exclude internal logs and duplicate
+    # copies of the full text from the portable file.
+    paper_fields = {"passages", "passages_json", "fullText", "provider_urls"}
+    return inv.model_dump_json(indent=2, exclude={
+        "debug": True, "manifest": True, "stage_stats": True, "pipeline": True,
+        "acquisition_records": True, "failure_reason": True,
+        "report": {key: {"__all__": paper_fields}
+                   for key in ("references", "cited_references", "sources_consulted")},
+    })
+
+
+def _render_export(inv: ResearchInvestigation) -> None:
+    st.subheader("Download report")
+    formats = {
+        "PDF": (lambda report: build_pdf_report(report, diagnostics=False), "pdf", "application/pdf"),
+        "Markdown": (build_markdown_report, "md", "text/markdown"),
+        "HTML": (build_html_report, "html", "text/html"),
+        "JSON": (_export_json, "json", "application/json"),
+    }
+    choice = st.radio("File format", list(formats), horizontal=True)
+    build, extension, mime = formats[choice]
+    # Keep only the current selection. _select_result clears it even for two
+    # imported files that have identical investigation IDs and timestamps.
+    key = (inv.id, inv.updatedAt, choice)
+    try:
+        cached = st.session_state.get("export_data")
+        if not cached or cached[0] != key:
+            cached = (key, build(inv))
+            if not cached[1]:
+                raise ValueError("Export validation failed")
+            st.session_state.export_data = cached
+    except Exception:
+        logger.exception("Report export failed")
+        st.error(f"The {choice} file could not be prepared. Choose another format.")
+        return
+    st.download_button(f"Download {choice}", cached[1], file_name=f"ResearchLens.{extension}", mime=mime)
+    st.caption("Use JSON to reopen this report in another session.")
+
+
+def _render_result(inv: ResearchInvestigation, job_id: str | None) -> None:
+    st.divider()
+    st.subheader(inv.question)
+    if st.session_state.get("is_sample"):
+        st.info("Saved example from a live search. This view uses the original report and citation checks.")
+    elif not job_id:
+        st.caption("Imported report · No new search or verification was performed.")
+    if inv.status in ("failed", "generation_error"):
+        if inv.status == "generation_error":
+            st.error("The report did not pass the final citation checks. Try a more specific question.")
+        else:
+            st.error("The research run stopped before completion. Please retry.")
+        return
+    if inv.status == "insufficient_evidence":
+        st.warning("There was too little supporting evidence for a reliable answer. Try a specific paper title or a deeper search.")
+    elif inv.status == "completed_with_warnings" or (inv.report and inv.report.publication_status == "partial"):
+        st.warning("Some findings have limited support. Review the evidence gaps and limitations below.")
+    if not inv.report:
+        st.info("There is no report in this record.")
+        return
+
+    rep = inv.report
+    warnings = list(dict.fromkeys(rep.retrieval_warnings + inv.retrieval_warnings))
+    if any(w.startswith("Semantic Scholar rate limit reached for") for w in warnings):
+        warnings = [w for w in warnings if w != "Semantic Scholar rate limit reached"]
+    if warnings:
+        st.warning("\n\n".join(warnings))
+    audit = rep.audit_snapshot
+    supported = audit.supported_claims_count if audit else inv.verifiedClaims
+    stats = [
+        ("Supported claims" if audit else "Verified claims", supported),
+        ("Cited papers", len(rep.cited_references) if rep.cited_references else "—"),
+        ("Full texts", inv.full_text_papers),
+        ("Confidence", inv.research_confidence.title()),
+    ]
+    for col, (label, value) in zip(st.columns(len(stats)), stats):
+        col.metric(label, value)
+    st.caption(f"Citation integrity · {_format_integrity_display(inv)}")
+
+    sections = ["Report", "Evidence", "Papers", "Export"]
+    if _enabled("RESEARCHLENS_DIAGNOSTICS") and not _enabled("RESEARCHLENS_DEMO"):
+        sections.append("Diagnostics")
+    view = st.radio("Report section", sections, horizontal=True, label_visibility="collapsed", key="result_view")
+    if view == "Report":
+        _render_report(inv)
+    elif view == "Evidence":
+        _render_evidence(inv)
+    elif view == "Papers":
+        _render_papers(inv, job_id)
+    elif view == "Export":
+        _render_export(inv)
+    else:
+        st.subheader("Stage timings")
+        st.dataframe([{"Stage": s.name, "Seconds": round(s.duration_ms / 1000, 2),
+                       "Inputs": s.in_count, "Outputs": s.out_count} for s in inv.stage_stats],
+                     hide_index=True)
+        st.json(inv.source_status)
+        st.json((inv.debug or {}).get("plan", {}))
+
+
+def main() -> None:
+    _authenticate()
+    try:
+        init_database()
+    except Exception:
+        logger.exception("Database initialization failed")
+        st.error("The research workspace is temporarily unavailable.")
+        return
+
+    st.markdown("""<style>
+      .block-container {max-width: 1100px; padding-top: 3.5rem;}
+      [data-testid="stMetric"] {border: 1px solid #334155; padding: .65rem 1rem; border-radius: .6rem;}
+      [data-testid="stMetricValue"] {font-size: 1.45rem;}
+      [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap: .8rem;}
+    </style>""", unsafe_allow_html=True)
+
+    with st.sidebar:
+        st.subheader("Search settings")
+        depth = st.radio("Research depth", ["Quick", "Standard", "Deep"], horizontal=True)
+        st.caption(f"Review up to {settings.DEPTH_COUNTS[depth]} papers.")
+        options = [name for name, enabled in [
+            ("arXiv", settings.ARXIV_ENABLED), ("Semantic Scholar", settings.SEMANTIC_SCHOLAR_ENABLED),
+            ("OpenAlex", settings.OPENALEX_ENABLED),
+        ] if enabled]
+        sources = st.multiselect("Academic sources", options, default=options)
+        st.divider()
+        _history()
+
+    st.title("ResearchLens")
+    st.write("Ask a research question, read the findings and check each citation against its source.")
+    st.session_state.setdefault("question", _EXAMPLE)
+    question = st.text_area("Research question", key="question", height=100, max_chars=500,
+                            placeholder="Name a paper, method or comparison to investigate.")
+    if not settings.is_llm_configured:
+        st.caption("No writing model is configured. ResearchLens will compile findings from verified passages.")
+    run, clear = st.columns([3, 1])
+    if run.button("Generate report", type="primary", use_container_width=True):
+        _start_job(question.strip(), depth, sources)
+    clear.button("Clear", on_click=_reset_question, use_container_width=True)
+
+    job_id = st.session_state.get("current_job_id")
+    if job_id:
+        try:
+            inv = _read_result(job_id)
+        except Exception:
+            logger.exception("Could not load the selected research job")
+            st.error("This report could not be opened. Try reopening it from history.")
+            return
+        if inv is None:
+            st.warning("This report is no longer available.")
+            return
+    else:
+        inv = st.session_state.get("imported")
+    if inv is not None:
+        _render_result(inv, job_id)
+
+
+if __name__ == "__main__":
+    main()

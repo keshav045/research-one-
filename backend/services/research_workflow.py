@@ -294,26 +294,21 @@ def _build_insufficient_evidence_report(
     n_citations = len(citations)
 
     summary = (
-        f"Insufficient empirical evidence found for query: \"{question}\"\n\n"
-        f"Reason: {reason}\n\n"
-        f"The pipeline retrieved {n_papers} candidate paper(s) and evaluated {n_citations} citation assertions. "
-        f"However, neural NLI entailment verification on DeBERTa-v3 did not corroborate the required factual assertions.\n\n"
-        f"Suggested actions:\n"
-        f"  - Rephrase the question with more specific paper titles, author names, or technical keywords.\n"
-        f"  - Increase research depth to 'Deep' to ingest additional candidate preprints.\n"
-        f"  - Ensure the target topic has open-access papers available on arXiv or Semantic Scholar."
+        f"{reason}\n\nThe search returned {n_papers} candidate papers. "
+        f"ResearchLens checked {n_citations} potential citations. "
+        "Try a specific paper title, author or technical term, or increase the search depth."
     )
 
     return ResearchReport(
         executiveSummary=summary,
-        methodology="Retrieved literature was evaluated against strict DeBERTa-v3 NLI thresholds. Insufficient entailment observed.",
+        methodology="Only claims supported by the retrieved source material can be included.",
         findings=[],
         comparisonTable=[],
         computationalRequirements="",
         contradictoryEvidence="",
-        limitations=["Strict evidence gate triggered: uncorroborated claims were rejected to prevent hallucination."],
-        conclusion="No definitive verified conclusion can be drawn from the currently ingested corpus.",
-        references=papers[:6],
+        limitations=["The available evidence was insufficient. This does not establish that no relevant studies exist."],
+        conclusion="The retrieved sources could not support a conclusion.",
+        sources_consulted=papers[:6],
     )
 
 
@@ -368,10 +363,6 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
                     db.commit()
                     return
 
-                _advance_step(pipeline, "step-1", "step-2")
-                job.set_pipeline(pipeline)
-                db.commit()
-
             elif node_name == "plan_query":
                 debug_info = accumulated_state.get("debug_info", {})
                 job.set_debug(debug_info)
@@ -418,13 +409,14 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
                     db.merge(rec)
                 _advance_step(pipeline, "step-3", "step-4")
                 _advance_step(pipeline, "step-4", "step-5")
+                _advance_step(pipeline, "step-5", "step-6")
                 job.set_pipeline(pipeline)
                 job.set_debug(accumulated_state.get("debug_info", {}))
                 job.set_stage_stats(accumulated_state.get("stage_stats", []))
                 db.commit()
 
-            elif node_name == "verify_claims":
-                _advance_step(pipeline, "step-5", "step-6")
+            elif node_name in ("verify_claims", "retry_existing_evidence"):
+                pipeline[5]["name"] = "Checking evidence and coverage"
                 job.set_pipeline(pipeline)
                 job.set_debug(accumulated_state.get("debug_info", {}))
                 job.set_stage_stats(accumulated_state.get("stage_stats", []))
@@ -450,7 +442,11 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
                 db.commit()
 
             elif node_name in ("write_report", "final_audit", "repair_report"):
+                # A rewrite may lead straight to synthesis if it found no new query.
+                for step in pipeline[:5]:
+                    step["status"] = "completed"
                 _advance_step(pipeline, "step-6", "step-7")
+                pipeline[6]["name"] = "Reviewing the final report"
                 job.set_pipeline(pipeline)
                 job.set_stage_stats(accumulated_state.get("stage_stats", []))
                 db.commit()
@@ -503,8 +499,8 @@ async def run_langgraph_research_pipeline(job_id: str, db: Session) -> None:
         if job is None:
             return
         job.status = "failed"
-        job.error_message = str(exc)
-        job.failure_reason = f"Execution error: {exc}"
+        job.error_message = type(exc).__name__
+        job.failure_reason = "The research run stopped before the report was ready. Please retry."
         for step in pipeline:
             if step["status"] == "active":
                 step["status"] = "failed"
@@ -686,20 +682,26 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
 
         # 2. Fast citation enrichment: only enrich if uncited candidates exist, and skip S2 batch if S2 already rate-limited
         from .paper_retrieval import get_s2_rate_limited_count
-        if get_s2_rate_limited_count() == 0 and any(getattr(p, "citationCount", 0) <= 0 for p in deduped_candidates[:30]):
+        use_s2 = (ResearchSource.SEMANTIC_SCHOLAR in sources and settings.SEMANTIC_SCHOLAR_ENABLED
+                  and get_s2_rate_limited_count() == 0 and get_source_status().get("Semantic Scholar") not in ("ERROR", "TIMEOUT"))
+        use_oa = (ResearchSource.OPENALEX in sources and settings.OPENALEX_ENABLED
+                  and get_source_status().get("OpenAlex") not in ("ERROR", "TIMEOUT", "RATE_LIMITED"))
+        if use_s2 and any(getattr(p, "citationCount", 0) <= 0 for p in deduped_candidates[:30]):
             enriched_candidates = await enrich_papers_with_s2(deduped_candidates[:30]) + deduped_candidates[30:]
         else:
             enriched_candidates = deduped_candidates
 
         # 3. Fallback: Enrich top uncited candidate papers with OpenAlex (single fast batch)
-        if any(getattr(p, "citationCount", 0) <= 0 for p in enriched_candidates[:25]):
+        if use_oa and any(getattr(p, "citationCount", 0) <= 0 for p in enriched_candidates[:25]):
             enriched_candidates = await enrich_papers_with_openalex(enriched_candidates)
 
         anchor_paper = None
         alternate_paper = None
         anchor_debug: dict[str, Any] = {"anchor_paper_id": None, "anchor_rule": "none", "anchor_confidence": "none", "reason": "not_factual_lookup"}
         if q_type == "factual_lookup":
-            anchor_paper, enriched_candidates, anchor_debug = await select_anchor_paper(enriched_candidates, title_guesses, question=question)
+            anchor_paper, enriched_candidates, anchor_debug = await select_anchor_paper(
+                enriched_candidates, title_guesses, question=question, allow_citation_chasing=use_s2,
+            )
             alt_id = anchor_debug.get("alternate_paper_id")
             alt_title = anchor_debug.get("alternate_paper_title")
             if alt_id or alt_title:
@@ -758,7 +760,8 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
             acquisition_records = []
         else:
             enriched_papers, acquisition_records = await extract_passages_with_telemetry(
-                ranked_papers, max_workers=settings.MAX_PDF_WORKERS
+                ranked_papers, max_workers=settings.MAX_PDF_WORKERS,
+                timeout_per_paper=settings.QUICK_PDF_SECONDS if depth == ResearchDepth.QUICK else 0,
             )
         
         passages_total = sum(len(p.passages or []) for p in enriched_papers)
@@ -819,7 +822,7 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
             record_stage("vector_indexing", t0, in_count=passages_total, out_count=indexed_count)
         except Exception as exc:
             logger.warning("[Pipeline] Vector store build failed: %s", exc)
-            record_stage("vector_indexing", t0, in_count=passages_total, out_count=0, error=str(exc))
+            record_stage("vector_indexing", t0, in_count=passages_total, out_count=0, error=type(exc).__name__)
 
         _advance_step(pipeline, "step-5", "step-6")
         job.set_pipeline(pipeline)
@@ -1059,8 +1062,8 @@ async def run_legacy_research_pipeline(job_id: str, db: Session) -> None:
         if job is None:
             return
         job.status = "failed"
-        job.error_message = str(exc)
-        job.failure_reason = f"Execution error: {exc}"
+        job.error_message = type(exc).__name__
+        job.failure_reason = "The research run stopped before the report was ready. Please retry."
         for step in pipeline:
             if step["status"] == "active":
                 step["status"] = "failed"

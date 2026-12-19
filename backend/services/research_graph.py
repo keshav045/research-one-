@@ -408,7 +408,7 @@ async def rewrite_search_queries(
     )
 
     try:
-        raw, provider = await _call_llm(prompt, max_tokens=150)
+        raw, provider = await asyncio.wait_for(_call_llm(prompt, max_tokens=150), timeout=10.0)
         if raw and raw.strip():
             match = re.search(r"\[.*\]", raw, re.DOTALL)
             if match:
@@ -635,13 +635,19 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
     deduped = filter_and_deduplicate([paper.model_copy(deep=True) for paper in papers])
     unique_count = len(deduped)
 
-    # Fast citation enrichment
-    if get_s2_rate_limited_count() == 0 and any(getattr(p, "citationCount", 0) <= 0 for p in deduped[:30]):
+    # Optional enrichment should not re-contact a timed-out or deselected source.
+    sources = _normalize_sources(state.get("sources"))
+    statuses = get_source_status()
+    use_s2 = (ResearchSource.SEMANTIC_SCHOLAR in sources and settings.SEMANTIC_SCHOLAR_ENABLED
+              and get_s2_rate_limited_count() == 0 and statuses.get("Semantic Scholar") not in ("ERROR", "TIMEOUT"))
+    use_oa = (ResearchSource.OPENALEX in sources and settings.OPENALEX_ENABLED
+              and statuses.get("OpenAlex") not in ("ERROR", "TIMEOUT", "RATE_LIMITED"))
+    if use_s2 and any(getattr(p, "citationCount", 0) <= 0 for p in deduped[:30]):
         enriched_candidates = await enrich_papers_with_s2(deduped[:30]) + deduped[30:]
     else:
         enriched_candidates = deduped
 
-    if any(getattr(p, "citationCount", 0) <= 0 for p in enriched_candidates[:25]):
+    if use_oa and any(getattr(p, "citationCount", 0) <= 0 for p in enriched_candidates[:25]):
         enriched_candidates = await enrich_papers_with_openalex(enriched_candidates)
 
     anchor_paper = None
@@ -658,6 +664,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
             enriched_candidates,
             expected_titles,
             question=question,
+            allow_citation_chasing=use_s2,
         )
         alt_id = anchor_debug.get("alternate_paper_id")
         alt_title = anchor_debug.get("alternate_paper_title")
@@ -780,8 +787,11 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         )
         enriched_papers = []
         acquisition_records = []
+        pdf_timeout = settings.QUICK_PDF_SECONDS if depth == ResearchDepth.QUICK else 0
         if _single_anchor_fast:
-            anc_enriched, anc_acq = await extract_passages_with_telemetry([anchor_paper], max_workers=1)
+            anc_enriched, anc_acq = await extract_passages_with_telemetry(
+                [anchor_paper], max_workers=1, timeout_per_paper=pdf_timeout,
+            )
             anc_p = anc_enriched[0] if anc_enriched else None
             if anc_p and anc_p.passages and not getattr(anc_p, "is_abstract_only", False) and len(anc_p.passages) >= 3:
                 enriched_papers = [anc_p]
@@ -804,9 +814,18 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
                             evidence_source="none",
                         )
                     )
-        if not enriched_papers:
+        if not enriched_papers and _single_anchor_fast and anc_acq and any(p is anchor_paper for p in ranked_papers):
+            # A failed or short anchor has already exhausted its acquisition attempt.
+            others = [p for p in ranked_papers if p is not anchor_paper]
+            _, other_records = await extract_passages_with_telemetry(
+                others, max_workers=settings.MAX_PDF_WORKERS, timeout_per_paper=pdf_timeout,
+            )
+            enriched_papers = ranked_papers
+            acquisition_records = list(other_records)
+            acquisition_records.insert(ranked_papers.index(anchor_paper), anc_acq[0])
+        elif not enriched_papers:
             enriched_papers, acquisition_records = await extract_passages_with_telemetry(
-                ranked_papers, max_workers=settings.MAX_PDF_WORKERS
+                ranked_papers, max_workers=settings.MAX_PDF_WORKERS, timeout_per_paper=pdf_timeout,
             )
 
     passages_total = sum(len(p.passages or []) for p in enriched_papers)
@@ -1162,7 +1181,7 @@ async def write_report_node(state: ResearchState) -> Dict[str, Any]:
     alternate_paper = state.get("alternate_paper")
     intent = state.get("intent", "literature_review")
     debug_info = dict(state.get("debug_info") or {})
-    stage_stats_dicts = state.get("stage_stats") or []
+    stage_stats_dicts = list(state.get("stage_stats") or [])
 
     # Map stage stat dicts to StageStat schema objects for synthesis
     stage_stats = [

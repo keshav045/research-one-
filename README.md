@@ -17,6 +17,20 @@ pinned: false
 
 ---
 
+## Try the demo
+
+After installing the [dependencies](#quick-start-run-on-your-computer), run `python run_local.py --demo`. On Windows, `run_local.bat --demo` uses the project's virtual environment. Open [the local workspace](http://127.0.0.1:8501).
+
+1. Keep **Quick** selected and use the prefilled Transformer question. Choose **Generate report** for a new search.
+2. Read **Report** for the answer, evidence gaps and limitations. In **Evidence**, match a citation to a quoted passage and page. **Papers** lists the retrieved sources.
+3. Open **Export** to download PDF, Markdown, HTML or JSON. A JSON file can be reopened in **Import a report**.
+
+**Open sample report** displays a [saved report](demo/ResearchLens-sample.pdf) from a public search with local verification. This option works without a new search or a writing model. The sample records the Semantic Scholar rate limit and the use of verified passages when the writer was unavailable. Its eight supported statements came from one cited paper. They do not measure accuracy on other questions.
+
+Demo mode starts Streamlit on the loopback interface and runs the workflow in its own worker. It disables LangSmith tracing, defaults to local embeddings and shows only the current session's history. New searches still use the configured research services and writer. Model loading and provider response times affect the first run.
+
+Quick mode allows up to 12 seconds of search per provider and 15 seconds per paper for full-text acquisition and parsing. These are per-stage limits. Slow providers can return partial results. Failed downloads use real abstracts when available. Standard and Deep keep the longer search and download windows. All modes use the same final citation checks when LangGraph is enabled.
+
 ## Why Use ResearchLens?
 
 Normal chatbots often make mistakes on research questions:
@@ -63,9 +77,9 @@ The workflow runs on **LangGraph**, so if a search misses something, it can look
 
 ## Results We Got
 
-All numbers below come directly from saved evaluation reports and the test run on the current code (`main` at `1b720e5`).
+The results below are historical snapshots from saved evaluations and the test run at commit `1b720e5`. Run the [tests](#running-tests--benchmarks) to check your current environment.
 
-### 1. Automated Tests (Latest Run)
+### 1. Automated Tests at `1b720e5`
 
 Run with `python -m pytest -m "not live"`:
 
@@ -147,7 +161,7 @@ From [FULL_EVAL_REPORT.md](evaluation/FULL_EVAL_REPORT.md):
 - **Honest gap reporting:** Shows which parts of a comparison question are supported, partial, or missing.
 - **Export anywhere:** Download reports from Streamlit as **PDF**, **Markdown**, **HTML**, or **JSON**.
 - **Choice of LLMs:** Supports **OpenAI**, **Google Gemini**, **Qwen**, **Ollama**, or local Hugging Face models.
-- **Shared job history:** FastAPI and Streamlit share the same SQLite or PostgreSQL database. Interrupted jobs are automatically marked as failed after 30 minutes without an update.
+- **History:** Reports persist in the configured database. Streamlit shows the current session by default. Outside demo mode, set `RESEARCHLENS_SHARED_HISTORY=true` only in a trusted workspace to list and delete reports across sessions. This display setting does not restrict FastAPI clients. Protect the API separately before exposing it to other users.
 - **Optional LangSmith tracing:** Track each workflow step, retry, and timing.
 
 ---
@@ -206,13 +220,17 @@ LANGSMITH_API_KEY=
 LANGSMITH_PROJECT=researchlens
 
 # Database & servers
+RESEARCHLENS_SHARED_HISTORY=false
+RESEARCHLENS_DIAGNOSTICS=false
+QUICK_SEARCH_SECONDS=12
+QUICK_PDF_SECONDS=15
 DATABASE_URL=sqlite:///./researchlens.db
 PDF_CACHE_DIR=./pdf_cache
 HOST=127.0.0.1
 PORT=8000
 ```
 
-> **Using Gemini only?** Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY=...`, and leave `OPENAI_API_KEY` unset (OpenAI takes priority if both keys are set). For Streamlit, put those values in `.streamlit/secrets.toml` or export them before starting. See [GEMINI.md](GEMINI.md) for details.
+> **Using Gemini only?** Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY=...`, and leave `OPENAI_API_KEY` unset. For Streamlit, put those values in `.streamlit/secrets.toml` or export them before starting. See [GEMINI.md](GEMINI.md) for details.
 
 ### Step 4: Start the App
 
@@ -220,10 +238,10 @@ PORT=8000
 python run_local.py
 ```
 
-On Windows, you can also double-click `run_local.bat`.
+On Windows, you can also double-click `run_local.bat`. The launcher starts both servers and loads models on demand. Set `SKIP_MODEL_WARMUP=false` in the shell before launch to preload the API models. For the Streamlit-only presentation, use `python run_local.py --demo`.
 
 Then open:
-- **Streamlit UI:** http://localhost:8501
+- **Streamlit UI:** http://127.0.0.1:8501
 - **FastAPI Backend:** http://127.0.0.1:8000
 - **API Docs (Swagger):** http://127.0.0.1:8000/docs
 - **Health Check:** http://127.0.0.1:8000/health
@@ -258,6 +276,8 @@ On read-only cloud hosting, the app falls back to `/tmp/researchlens_st.db` for 
 ---
 
 ## Running Tests & Benchmarks
+
+The test suite uses a temporary database and PDF cache. It disables provider credentials and LangSmith tracing. To include the public search checks, set `ARXIV_LIVE=1` and run `python -m pytest`. Public services can rate-limit a run.
 
 ```bash
 # Install test tools (if not installed yet)

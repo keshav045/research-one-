@@ -14,7 +14,7 @@
       "status": "HEALTHY"
     },
     "filesystem": {
-      "pdf_cache_path": "C:\\Users\\kesha\\OneDrive\\Desktop\\research-one\\pdf_cache",
+      "pdf_cache_path": "pdf_cache",
       "writable": true,
       "status": "HEALTHY"
     },

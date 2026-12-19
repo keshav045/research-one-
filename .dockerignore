@@ -34,3 +34,6 @@ scratch/
 .env.local
 .env.*.local
 backend/.env
+.streamlit/secrets.toml
+*.db-*
+*.sqlite
