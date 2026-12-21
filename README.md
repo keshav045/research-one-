@@ -103,15 +103,14 @@ From [evaluation_report.json](evaluation/evaluation_report.json) (3 sample queri
 
 ### 3. Benchmark & Answer Quality
 
+The [retrieval and report audit](evaluation/RETRIEVAL_REPORT_AUDIT.md) compares ranked results, citations and answer coverage on the same five cached questions. The historical search-only run below used placeholder values for PDF and citation checks and recorded an invalid NDCG above 1. Those values are excluded from the table.
+
 From [benchmark_report.json](evaluation/benchmark_report.json) (5 easy questions: Transformer, RAG, BERT, ResNet, Adam) and [generation_eval_report.json](evaluation/generation_eval_report.json) (3 easy questions, judged by `gpt-4o-mini`):
 
 | Evaluation | What Was Checked | Result |
 | :--- | :--- | :---: |
 | Retrieval benchmark (5 easy queries) | Recall@5 & Recall@10 | **`100%`** |
-| Retrieval benchmark (5 easy queries) | PDF download success | **`100%`** |
-| Retrieval benchmark (5 easy queries) | Citation precision | **`100%`** |
-| Retrieval benchmark (5 easy queries) | Unsupported claim rate | **`0%`** |
-| Retrieval benchmark (5 easy queries) | Facet coverage | **`61.7%`** |
+| Retrieval benchmark (5 easy queries) | Facet coverage in retrieved text | **`61.7%`** |
 | Retrieval benchmark (5 easy queries) | Average time per query | **`27.7 s`** |
 | LLM judge (3 easy queries, out of 5) | Faithfulness | **`4.33 / 5`** |
 | LLM judge (3 easy queries, out of 5) | Answer relevance | **`4.33 / 5`** |
@@ -288,6 +287,9 @@ python -m pytest -m "not live"
 
 # Run a quick 5-query benchmark using cached data
 python -m evaluation.benchmark --offline --max 5 --output benchmark-smoke.tmp
+
+# Check PDF acquisition, verification, citations and report content as well
+python -m evaluation.benchmark --offline --e2e --max 5 --output benchmark-e2e.tmp
 ```
 
 ---

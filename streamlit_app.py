@@ -251,7 +251,7 @@ def build_markdown_report(inv: ResearchInvestigation) -> str:
         f"- **Status**: `{inv.status.upper()}`",
         f"- **Research Confidence**: `{inv.research_confidence}`",
         f"- **Citation Integrity**: `{_format_integrity_display(inv)}`",
-        f"- **Evidence Coverage**: `{inv.evidence_coverage}%`",
+        f"- **Candidate claims verified**: `{inv.evidence_coverage}%`",
         f"- **Papers Analyzed**: {inv.papersAnalyzed}",
     ]
     if ft_share is not None and ab_share is not None:

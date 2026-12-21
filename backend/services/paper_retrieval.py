@@ -531,8 +531,12 @@ def _format_arxiv_query_expr(phrase: str) -> str:
     cleaned = re.sub(r'["\']', '', phrase).strip()
     if not cleaned:
         return ""
-    if ":" in cleaned:
+    if re.match(r"^(?:ti|au|abs|all|cat|id|jr|co|rn|doi):", cleaned, re.I):
         return cleaned
+    if ":" in cleaned:
+        return f'ti:"{cleaned}"'
+    if re.fullmatch(r"[\w-]+", cleaned) and sum(ch.isupper() or ch.isdigit() for ch in cleaned) >= 2:
+        return f'all:"{cleaned}"'
 
     lower_p = cleaned.lower()
     if "pagedattention" in lower_p:

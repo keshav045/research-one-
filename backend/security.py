@@ -185,6 +185,7 @@ ACADEMIC_SCHOLARLY_KEYWORDS = {
     "architecture", "architectures", "mechanism", "mechanisms", "framework", "formulation",
     "theorem", "hypothesis", "dataset", "datasets", "benchmark", "benchmarks", "sota",
     "ablation", "evaluation", "citation", "citations", "survey", "paradigm", "proof", "experiment",
+    "abstract", "abstracts", "meta-analysis", "false positive", "false negative",
     # Computer Science, Machine Learning & AI
     "transformer", "transformers", "attention", "self-attention", "neural", "deep learning",
     "machine learning", "gradient", "gradients", "backpropagation", "convolution", "convolutional",
@@ -199,7 +200,7 @@ ACADEMIC_SCHOLARLY_KEYWORDS = {
     "mutation", "mutations", "clinical", "efficacy", "pathway", "therapy", "cellular", "receptor",
     "biology", "biological", "biomedical", "pharmacology", "immunology", "quantum", "thermodynamics",
     "trial", "trials", "cohort", "cohorts", "outpatient", "inpatient", "pediatric", "adult",
-    "remission", "dosage", "placebo", "randomized", "endpoint", "biomarker",
+    "remission", "dosage", "placebo", "randomized", "endpoint", "biomarker", "readmission", "readmissions",
     "runtime", "latency", "throughput", "perplexity", "energy", "kwh", "joules", "flops",
     "table", "tables", "appendix", "metric", "metrics", "split", "splits", "benchmarking",
     "fuzzing", "theorem", "theorems", "consensus", "byzantine", "watermark", "quantization",
@@ -281,7 +282,7 @@ def check_academic_scope(query: str) -> tuple[bool, Optional[str]]:
     academic_hits = len(tokens.intersection(ACADEMIC_SCHOLARLY_KEYWORDS))
     academic_hits += sum(
         1 for keyword in ACADEMIC_SCHOLARLY_KEYWORDS
-        if " " in keyword and re.search(rf"\b{re.escape(keyword)}\b", q_lower)
+        if (" " in keyword or "-" in keyword) and re.search(rf"\b{re.escape(keyword)}\b", q_lower)
     )
 
     # 5. Check for structural academic inquiry patterns (domain-agnostic scholarly form)

@@ -59,6 +59,10 @@ class TestMRR:
 
 
 class TestNDCGAtK:
+    def test_duplicate_hits_do_not_inflate_ndcg(self):
+        assert compute_ndcg_at_k(["p1", "p1"], {"p1"}) == 1.0
+        assert compute_ndcg_at_k(["p1", "p1", "p2"], {"p1", "p2"}) < 1.0
+
     def test_perfect_ranking(self):
         # Hits at rank 1 and 2 is ideal
         perfect = ["p1", "p2", "p3"]

@@ -11,6 +11,7 @@ import logging
 import math
 import re
 import time
+import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Optional, Any
@@ -457,7 +458,7 @@ async def select_anchor_paper(
     for p in papers:
         p_norm = normalize_paper_title(p.title)
         words = p_norm.split()
-        if len(words) >= 4 and (p_norm in norm_q or norm_q in p_norm) and get_cites(p) >= min_citations:
+        if len(words) >= 4 and f" {p_norm} " in f" {norm_q} ":
             exact_in_q.append(p)
     if exact_in_q:
         exact_in_q.sort(key=lambda p: (get_cites(p), 1 if p.pdfUrl else 0), reverse=True)
@@ -467,7 +468,7 @@ async def select_anchor_paper(
         if check_derivative_guard(best_anchor.title, question):
             conf = "uncertain"
             conf_note = f"Derivative variant detected in anchor title: '{best_anchor.title}'"
-        logger.info("[Anchor] Rule 'exact_title_in_question' selected anchor: '%s' (cites=%d >= %d, conf=%s)", best_anchor.title, get_cites(best_anchor), min_citations, conf)
+        logger.info("[Anchor] Exact title in question: '%s' (cites=%d, conf=%s)", best_anchor.title, get_cites(best_anchor), conf)
         return best_anchor, papers, {
             "anchor_paper_id": best_anchor.id,
             "anchor_paper_title": best_anchor.title,
@@ -497,7 +498,8 @@ async def select_anchor_paper(
                 exact_matches.append(p)
         if exact_matches:
             exact_matches.sort(
-                key=lambda p: (not check_derivative_guard(p.title, question), get_cites(p), 1 if p.pdfUrl else 0),
+                key=lambda p: (normalize_paper_title(p.title) in norm_guesses,
+                               not check_derivative_guard(p.title, question), get_cites(p), bool(p.pdfUrl)),
                 reverse=True,
             )
             best_anchor = exact_matches[0]
@@ -730,9 +732,9 @@ async def select_anchor_paper(
 
 def _normalize_title(title: str) -> str:
     """Normalize paper title for deduplication."""
-    t = re.sub(r"\s+v\d+(\.\d+)?$", "", (title or "").lower().strip())
-    return re.sub(r"[^a-z0-9]", "", t)
-
+    t = unicodedata.normalize("NFKC", title or "").casefold().strip()
+    t = re.sub(r"\s+v\d+(\.\d+)?$", "", t)
+    return "".join(ch for ch in t if ch.isalnum())
 
 def _extract_arxiv_id(paper: Paper) -> Optional[str]:
     """Extract clean arXiv ID without version suffix."""
@@ -817,6 +819,50 @@ def _extract_openalex_id(paper: Paper) -> Optional[str]:
     return None
 
 
+def _conflicting_metadata(left: Paper, right: Paper) -> bool:
+    """Catch unrelated records sharing a stale provider ID or PDF URL."""
+    if _normalize_title(left.title) == _normalize_title(right.title):
+        return False
+
+    def title_words(paper: Paper) -> set[str]:
+        return {word for word in normalize_paper_title(paper.title).split()
+                if len(word) > 2 and word not in {"the", "and", "for", "with", "from"}}
+
+    a, b = title_words(left), title_words(right)
+    if not a or not b or len(a & b) * 2 >= min(len(a), len(b)):
+        return False
+
+    def author_names(paper: Paper) -> set[str]:
+        return {name.casefold().split(",")[0].split()[-1] for name in paper.authors
+                if name.strip() and name.casefold() != "unknown" and name.split(",")[0].strip()}
+
+    return not (author_names(left) & author_names(right))
+
+
+def _title_fallback_compatible(left: Paper, right: Paper) -> bool:
+    """Reject title-only matches when known metadata disagrees."""
+    if left.publicationYear and right.publicationYear and left.publicationYear != right.publicationYear:
+        return False
+    def surnames(paper: Paper) -> set[str]:
+        return {name.casefold().split(",")[0].split()[-1] for name in paper.authors if name.split(",")[0].strip() and name.strip().casefold() != "unknown"}
+    left_names, right_names = surnames(left), surnames(right)
+    return not (left_names and right_names and left_names.isdisjoint(right_names))
+
+def _preprint_publication_match(left: Paper, right: Paper) -> bool:
+    """Conservatively link a preprint to its publication without a cross-ID."""
+    for preprint, publication in ((left, right), (right, left)):
+        if not (_extract_arxiv_id(preprint) and not _extract_doi(preprint) and _extract_doi(publication) and not _extract_arxiv_id(publication)):
+            continue
+        if not (preprint.publicationYear and publication.publicationYear and 0 <= publication.publicationYear - preprint.publicationYear <= 3):
+            continue
+        title = _normalize_title(preprint.title)
+        if len(preprint.title.split()) < 4 or title != _normalize_title(publication.title):
+            continue
+        names = {n.strip().casefold() for n in preprint.authors if n.strip() and n.strip().casefold() != "unknown"}
+        other_names = {n.strip().casefold() for n in publication.authors if n.strip() and n.strip().casefold() != "unknown"}
+        if names and names == other_names:
+            return True
+    return False
 def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
     """
     Deduplicates candidate papers deterministically:
@@ -830,12 +876,16 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
       keeps the highest citationCount, merges pdfUrl, abstract, venue, authors, and external IDs.
     - Drops papers with:
       - 'withdrawn' in title
-      - empty abstract (< 20 chars)
+       - empty abstract (< 20 chars) without a full-text source
       - publication year in the future
     """
     current_year = datetime.now(timezone.utc).year + 1
     key_to_paper: dict[str, Paper] = {}
+    title_to_papers: dict[str, list[Paper]] = {}
     cleaned: list[Paper] = []
+    # A provider may link the wrong arXiv PDF. Check against the primary
+    # record before merging ANY metadata, regardless of input order.
+    originals = {_extract_arxiv_id(p): p for p in papers if p.id.startswith("arxiv-")}
 
     for p in papers:
         # Check withdrawn
@@ -844,7 +894,7 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             continue
 
         # Check empty abstract
-        if not p.abstract or len(p.abstract.strip()) < 20:
+        if len((p.abstract or "").strip()) < 20 and not (p.pdfUrl or p.passages or _extract_arxiv_id(p)):
             logger.info("[Ranker] Dropping paper with empty/short abstract: %s", p.title[:60])
             continue
 
@@ -856,6 +906,9 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
         # Canonical deduplication keys in priority order: DOI, arXiv ID, S2 ID, OpenAlex ID, title
         doi = _extract_doi(p)
         aid = _extract_arxiv_id(p)
+        if aid and aid in originals and _conflicting_metadata(originals[aid], p):
+            logger.warning("[Ranker] Ignoring inconsistent record %s linking to arXiv %s", p.id, aid)
+            continue
         s2id = _extract_s2_id(p)
         oaid = _extract_openalex_id(p)
         title_key = _normalize_title(p.title)
@@ -869,10 +922,15 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             existing = key_to_paper[f"s2:{s2id}"]
         elif oaid and f"openalex:{oaid}" in key_to_paper:
             existing = key_to_paper[f"openalex:{oaid}"]
-        elif f"title:{title_key}" in key_to_paper:
-            existing = key_to_paper[f"title:{title_key}"]
-
+        elif title_key:
+            candidates = [q for q in title_to_papers.get(title_key, []) if _preprint_publication_match(q, p) or _title_fallback_compatible(q, p)]
+            candidates = [q for q in candidates if not (aid and _extract_arxiv_id(q) not in (None, aid)) and not (doi and _extract_doi(q) not in (None, doi))]
+            if len(candidates) == 1:
+                existing = candidates[0]
         if existing is not None:
+            if _conflicting_metadata(existing, p):
+                logger.warning("[Ranker] Skipping conflicting duplicate %s for %s", p.id, existing.id)
+                continue
             # Merge duplicate record into existing canonical record
             # 1. Highest citationCount
             p_cites = getattr(p, "citationCount", 0) or 0
@@ -953,7 +1011,9 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
                 key_to_paper[f"s2:{s2id}"] = existing
             if oaid:
                 key_to_paper[f"openalex:{oaid}"] = existing
-            key_to_paper[f"title:{title_key}"] = existing
+            title_candidates = title_to_papers.setdefault(title_key, [])
+            if all(q is not existing for q in title_candidates):
+                title_candidates.append(existing)
             continue
 
         # New canonical paper
@@ -968,6 +1028,11 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             if oaid
             else f"title:{title_key}"
         )
+        base_id = canon_id
+        suffix = 2
+        while any(q.canonical_id == canon_id for q in cleaned):
+            canon_id = f"{base_id}:{suffix}"
+            suffix += 1
         p.canonical_id = canon_id
         p.version = _extract_arxiv_version(p)
         p.provider_urls = _collect_paper_urls(p)
@@ -987,7 +1052,7 @@ def filter_and_deduplicate(papers: list[Paper]) -> list[Paper]:
             key_to_paper[f"s2:{s2id}"] = p
         if oaid:
             key_to_paper[f"openalex:{oaid}"] = p
-        key_to_paper[f"title:{title_key}"] = p
+        title_to_papers.setdefault(title_key, []).append(p)
         cleaned.append(p)
 
     logger.info("[Ranker] Filtered & deduplicated %d candidates -> %d valid papers", len(papers), len(cleaned))
@@ -1399,6 +1464,31 @@ def rank_papers(
         logger.info("[Ranker] No candidate papers available after ranking.")
         return []
 
+    # Quick lookups should not fill the evidence pool with papers that merely
+    # cite the requested work. Keep the wider pool for reviews, empirical
+    # comparisons, ambiguous matches and searches with a missing subject.
+    if depth_val == ResearchDepth.QUICK.value:
+        from .query_planner import is_origin_lookup, named_method_pair
+        if (
+            anchor_paper and is_origin_lookup(question) and len(objectives or []) <= 1
+            and normalize_paper_title(ranked[0].title) == normalize_paper_title(anchor_paper.title)
+            and any(normalize_paper_title(t) == normalize_paper_title(ranked[0].title) for t in (title_guesses or []))
+            and not check_derivative_guard(ranked[0].title, question)
+            and (ranked[0].pdfUrl or ranked[0].passages)
+        ):
+            ranked = ranked[:1]
+        pair, scope = named_method_pair(question)
+        if (scope and pair and objectives and len(objectives) == len(pair)
+                and not re.search(r"\b(?:evaluat\w*|studies|survey|literature|review|benchmarks?|results?|"
+                                  r"limitations?|performance|accuracy|latency|datasets?|failure\w*|evidence)\b", question, re.I)):
+            primary = []
+            for obj in objectives:
+                matches = [p for p in ranked if _score_paper_for_objective(p, obj)[0][0] >= 5]
+                if len(matches) == 1 and (matches[0].pdfUrl or matches[0].passages):
+                    primary.append(matches[0])
+            if len({p.id for p in primary}) == len(pair):
+                ranked = primary
+
     logger.info("[Ranker] Top paper: '%s' (relevance=%.2f, cites=%d)", ranked[0].title, getattr(ranked[0], "relevance_score", 0.0), getattr(ranked[0], "citationCount", 0) or 0)
 
     # Re-assign sequential IDs: paper-1, paper-2, ...
@@ -1427,6 +1517,9 @@ def build_retrieval_trace(
     acq_by_id: dict[str, AcquisitionRecord] = {}
     for rec in acq_records or []:
         acq_by_id[rec.paper_id] = rec
+    for rp in ranked:
+        if rp.canonical_id in acq_by_id:
+            acq_by_id[rp.id] = acq_by_id[rp.canonical_id]
 
     scored_pool = sorted(candidates, key=lambda c: getattr(c, "relevance_score", 0.0), reverse=True)
     after_pos_by_key: dict[str, int] = {}
@@ -1564,7 +1657,8 @@ def _matches_acronym_in_title(acronym: str, title: str) -> bool:
 def _score_paper_for_objective(paper: Paper, objective: Any) -> tuple[tuple[int, int, int, float, int], str]:
     """
     Score a candidate paper for a specific objective and return (sort_key, selection_reason).
-    Tier 4: exact title_guess match or candidate explicitly introduces the named subject/method.
+    Tiers 6 and 5: exact paper title and explicit method names or definitions.
+    Tier 4: a likely introduction of the named subject/method.
     Tier 3: candidate title names the subject (without primarily introducing a different method).
     Tier 2: comparative study / shared baseline covering multiple subjects in abstract/title.
     Tier 1: partial subject token match in abstract.
@@ -1590,7 +1684,8 @@ def _score_paper_for_objective(paper: Paper, objective: Any) -> tuple[tuple[int,
     # Also extract short distinctive uppercase/alnum method tokens like BM25, RAG, CRAG, FAISS
     method_tokens = [
         tok for tok in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", raw_label)
-        if (tok.isupper() or "-" in tok or any(c.isdigit() for c in tok)) and len(tok) >= 2 and tok.lower() not in STOP_WORDS
+        if (tok.isupper() or "-" in tok or any(c.isdigit() for c in tok) or sum(c.isupper() for c in tok) >= 2)
+        and len(tok) >= 2 and tok.lower() not in STOP_WORDS
     ]
 
     p_title = paper.title or ""
@@ -1599,8 +1694,26 @@ def _score_paper_for_objective(paper: Paper, objective: Any) -> tuple[tuple[int,
     p_abs_low = p_abs.lower()
     p_title_prefix = re.split(r":|\s-\s|\s-", p_title_low)[0].strip()
 
+    if raw_label in (obj.get("source_targets") or []):
+        if re.search(rf"(?<!\w){re.escape(raw_label)}(?![\w-])", p_title, re.I):
+            return (4, 1, 1, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"named_source:{raw_label}"
+        return (0, 0, 0, 0.0, 0), "different_source"
+
     if normalize_paper_title(p_title) in titles:
-        return (4, 1, 1, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"exact_title_guess:{raw_label}"
+        return (6, 1, 1, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"exact_title_guess:{raw_label}"
+
+    # Giving an explicit definition priority over a secondary mention matters
+    # for names that only appear in the abstract of the original paper.
+    if len(exact_phrases) == 1 and len(label_no_parens.split()) == 1 and method_tokens:
+        name = re.escape(label_no_parens.casefold())
+        title_name = p_title_prefix == label_no_parens.casefold()
+        definition = re.search(
+            rf"\b(?:we|this (?:paper|work))\s+(?:present|introduce|propose|develop|design)s?\s+"
+            rf"(?:[^\n.?!]{{0,64}}\(\s*)?{name}(?![\w-])", p_abs_low,
+        )
+        if title_name or definition:
+            return (5, int(title_name), int(bool(definition)), float(paper.relevance_score or 0.0),
+                    int(paper.citationCount or 0)), f"introduces_named_method:{raw_label}"
 
     # Check exact method token boundary match (hyphen-safe: 'self-rag' does not match 'rag' or 'instructrag')
     def _has_exact_method_token(haystack: str, tok: str) -> bool:
@@ -1647,6 +1760,21 @@ def _score_paper_for_objective(paper: Paper, objective: Any) -> tuple[tuple[int,
     in_title = exact_tok_in_title or bool(label_terms and label_terms <= title_terms)
     in_abstract = exact_tok_in_abs or bool(label_terms and label_terms <= abs_terms)
 
+    # A plural acronym can appear in the abstract even when the paper title
+    # spells out the method. Preserve word boundaries for distinct variants.
+    if not in_abstract:
+        in_abstract = any(
+            tok.isupper() and len(tok) >= 3 and _has_exact_method_token(p_abs_low, tok + "s")
+            for tok in method_tokens
+        )
+    # A hyphenated modifier ("leader-based") should not veto a named
+    # method whose other terms appear across the title and abstract.
+    if not in_title and not in_abstract and len(label_terms & (title_terms | abs_terms)) >= 2:
+        if any(word in title_terms and word not in generic for word in label_terms) and not any(
+            token.isupper() for token in method_tokens
+        ):
+            return (1, 1, 2, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"partial_subject_match:{raw_label}"
+
     # Guard: prevent single-token 'RAG' or 'Self-RAG' from accidentally matching 'InstructRAG' when 'InstructRAG' isn't the objective
     if method_tokens and not in_title and not in_abstract:
         return (0, 0, 0, 0.0, 0), ""
@@ -1664,7 +1792,8 @@ def _score_paper_for_objective(paper: Paper, objective: Any) -> tuple[tuple[int,
     # Partial token match only when >= 2 core label terms match (handles multi-word phrases like 'dense retrieval using a FAISS index')
     if len(label_terms) >= 2:
         overlap_cnt = len(label_terms & (title_terms | abs_terms))
-        if overlap_cnt >= 2 or any(_has_exact_method_token(p_title_low + " " + p_abs_low, mt) for mt in method_tokens):
+        distinctive_title_match = any(len(term) >= 8 for term in label_terms & title_terms)
+        if overlap_cnt >= 2 or distinctive_title_match or any(_has_exact_method_token(p_title_low + " " + p_abs_low, mt) for mt in method_tokens):
             return (1, int(bool(label_terms & title_terms)), overlap_cnt, float(paper.relevance_score or 0.0), int(paper.citationCount or 0)), f"partial_subject_match:{raw_label}"
 
     return (0, 0, 0, 0.0, 0), ""

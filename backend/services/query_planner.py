@@ -156,11 +156,21 @@ def classify_question_type(question: str) -> str:
     return "literature_review"
 
 
+def is_origin_lookup(question: str) -> bool:
+    """A request for the original work, without a comparison or follow-up survey."""
+    return bool(re.search(
+        r"\b(?:(?:which|what)\s+paper|who)\s+(?:first\s+)?"
+        r"(?:introduced|proposed|invented|created|presented|developed)\b", question, re.I,
+    )) and not (_STRICT_COMPARATIVE_PATTERNS.search(question) or re.search(
+        r"\b(?:subsequent|later|follow[- ]up|other (?:papers|studies)|across studies)\b", question, re.I,
+    ))
+
+
 def is_single_paper_lookup(question: str) -> bool:
-    """Identify factual lookups that explicitly limit the source or request a locator."""
+    """Identify factual lookups for the original work, a named source or a locator."""
     return (
         classify_question_type(question) == "factual_lookup"
-        and bool(_ORIGINAL_TABLE_RE.search(question) or re.search(
+        and bool(is_origin_lookup(question) or _ORIGINAL_TABLE_RE.search(question) or re.search(
             r"\b(?:in\s+the\s+original|using\s+the\s+original|Attention\s+Is\s+All\s+You\s+Need|"
             r"in\s+the\s+[A-Z][A-Za-z0-9\-]+\s+paper|according\s+to\s+(?:Section|Table)\s+\d|"
             r"cite\s+(?:the\s+)?(?:section|table|appendix|footnote))\b",
@@ -284,12 +294,54 @@ _METRIC_TOKENS_RE = re.compile(
 )
 
 
+def named_method_pair(question: str) -> tuple[list[str], str]:
+    """Keep the scope and follow-up questions separate from two method names."""
+    core, _ = _split_question_and_instructions(question)
+    pair = re.match(
+        r"^(?:compare(?: and contrast)?|contrast|how (?:do|does)|what (?:are the )?differences between)\s+"
+        r"([\w-]+)\s+(?:and|with|versus|vs\.?)\s+([\w-]+)"
+        r"(?=\s+(?:on|in|for|with|across|regarding|differ|compare|handle|use|achieve|reduce)\b|[.?!]|$)",
+        core, re.I,
+    )
+    if not pair or any(sum(ch.isupper() or ch.isdigit() for ch in term) < 2 for term in pair.groups()):
+        return [], ""
+    scope = re.sub(r"^(?:differ|compare)\s+", "", core[pair.end():].strip(" .?!"), flags=re.I)
+    return list(pair.groups()), scope
+
+
+def comparison_topics(question: str) -> list[str]:
+    """Extract independent search phrases from the shared part of a comparison."""
+    _, scope = named_method_pair(question)
+    if not scope:
+        return []
+    follow_up = re.split(r"[.!?]\s+", scope, maxsplit=1)[-1]
+    skip = STOP_WORDS | META_WORDS | {
+        "differ", "differs", "their", "each", "both", "remain", "use", "uses",
+        "address", "role", "play", "obtain", "respectively", "between", "regarding",
+    }
+    topics = []
+    for part in re.split(r"[,;]|\b(?:and|versus)\b", follow_up, flags=re.I):
+        terms = [w for w in re.findall(r"[\w-]+", part) if w.lower() not in skip and len(w) > 1]
+        if terms:
+            topics.append(" ".join(terms[:6]))
+    return list(dict.fromkeys(topics))[:3]
+
+
 def _extract_comparison_clauses(question: str) -> tuple[list[str], str]:
     """Split comparative/compound questions into clean subjects plus optional shared dimension/context suffix."""
     core_question, _ = _split_question_and_instructions(question)
     q_clean = core_question.strip().rstrip("?.!").strip()
     if not q_clean:
         return [], ""
+
+    # Keep both sources separate and apply the shared question to each of them.
+    named_studies = list(dict.fromkeys(re.findall(r"\b(?:Study|Paper|Trial)\s+[A-Z0-9][\w-]*\b", q_clean)))
+    if len(named_studies) >= 2:
+        return named_studies, q_clean
+
+    pair, scope = named_method_pair(question)
+    if pair:
+        return pair, scope
 
     # Pull out trailing global scope / dimension clauses iteratively (e.g., "in factual-QA performance and limitations")
     context_parts: list[str] = []
@@ -494,8 +546,11 @@ def extract_requested_requirements(question: str) -> list[dict[str, Any]]:
         r"Model\s+[A-Z0-9\-]+)\b",
         text,
     )))
+    pair, _ = named_method_pair(text)
+    if pair:
+        methods = pair
     sources = list(dict.fromkeys(re.findall(
-        r"\b(?:Study\s+[A-Z0-9]+|Paper\s+[A-Z0-9\-]+|Trial\s+[A-Z0-9\-]+)\b",
+        r"\b(?:Study|Paper|Trial)\s+[A-Z0-9][\w-]*\b",
         text,
     )))
     datasets = list(dict.fromkeys(re.findall(
@@ -634,13 +689,14 @@ def extract_requested_requirements(question: str) -> list[dict[str, Any]]:
 def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_type: str) -> list[dict[str, Any]]:
     """Construct structured ObjectiveSpec dicts for every distinct question aspect."""
     core_question, _ = _split_question_and_instructions(question)
+    pair, _ = named_method_pair(question)
     dim_source = context_suffix or core_question or question
     requested_dimensions = _extract_requested_dimensions(dim_source)
     if q_type == "factual_lookup" and re.search(r"\bmechanisms?\b|\bhow\s+(?:do|does)\b[^?]*\bwork\b", core_question, re.I):
         requested_dimensions.insert(0, "mechanism")
     requested_reqs = extract_requested_requirements(question)
     source_targets = list(dict.fromkeys(re.findall(
-        r"\b(?:Study\s+[A-Z0-9]+|Paper\s+[A-Z0-9\-]+|Trial\s+[A-Z0-9\-]+)\b",
+        r"\b(?:Study|Paper|Trial)\s+[A-Z0-9][\w-]*\b",
         question,
     )))
     ctx_tokens = [
@@ -661,7 +717,15 @@ def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_
             c_tokens = [w for w in re.findall(r"[A-Za-z0-9][-A-Za-z0-9]*", clause) if w.lower() not in STOP_WORDS]
         q_tokens = list(dict.fromkeys(ctx_tokens + c_tokens))
         search_q = " ".join(q_tokens[:7]) or clause.strip()
-        if len(targets) >= 2 and q_type == "factual_lookup":
+        if pair and context_suffix and label in pair:
+            # A long Boolean conjunction excludes the original paper when the
+            # author used different terminology. Search the method itself first.
+            search_q = label
+            sub_q = f"{label} {context_suffix}?"
+        elif label in source_targets and len(source_targets) > 1:
+            sub_q = f"{core_question} Focus on {label}."
+            search_q = " ".join([label, *ctx_tokens])
+        elif len(targets) >= 2 and q_type == "factual_lookup":
             sub_q = f"{core_question} Focus on {label}."
         elif len(targets) >= 2:
             ctx_phrase = f" {context_suffix}" if context_suffix else ""
@@ -686,15 +750,15 @@ def _build_objectives(question: str, clauses: list[str], context_suffix: str, q_
             label=label,
             query=search_q,
             sub_question=sub_q,
-            comparison_dimensions=(["mechanism", *requested_dimensions] if len(targets) > 1 and q_type != "factual_lookup" else list(requested_dimensions)),
+            comparison_dimensions=(["mechanism", *requested_dimensions] if len(targets) > 1 and q_type != "factual_lookup" and label not in source_targets else list(requested_dimensions)),
             overlap_note=overlap_note,
             required_evidence_count=1,
             title_guesses=[
-                title for pattern, _, titles in _CANONICAL_SEEDS if _seed_matches(pattern, f"{clause} {context_suffix}")
+                title for pattern, _, titles in _CANONICAL_SEEDS if _seed_matches(pattern, clause if pair else f"{clause} {context_suffix}")
                 for title in titles
-            ] if getattr(settings, "SEED_PAPERS_ENABLED", True) else [],
+            ] if label not in source_targets and getattr(settings, "SEED_PAPERS_ENABLED", True) else [],
             requirements=obj_reqs,
-            source_targets=source_targets,
+            source_targets=[label] if label in source_targets else source_targets,
         )
         objectives.append(spec.model_dump())
 
@@ -1009,7 +1073,7 @@ def validate_query_plan_schema(plan: dict[str, Any], original_question: str) -> 
         if factual_lookup:
             obj_dict["comparison_dimensions"] = list(requested_dimensions)
         elif dimensions and len(raw_objectives) > 1:
-            existing_dims = list(obj_dict.get("comparison_dimensions") or ["mechanism"])
+            existing_dims = list(obj_dict.get("comparison_dimensions") or [])
             for d in dimensions:
                 if d not in existing_dims:
                     existing_dims.append(d)
@@ -1030,7 +1094,7 @@ def validate_query_plan_schema(plan: dict[str, Any], original_question: str) -> 
     if len(valid_objectives) > 1 and not factual_lookup:
         for obj_dict in valid_objectives:
             dims = list(obj_dict.get("comparison_dimensions") or [])
-            if "mechanism" not in dims:
+            if "mechanism" not in dims and obj_dict["label"] not in (obj_dict.get("source_targets") or []):
                 dims.insert(0, "mechanism")
             for d in dimensions:
                 if d not in dims:
@@ -1131,11 +1195,13 @@ def fallback_query_planner(question: str) -> QueryPlan:
     for obj in objectives:
         known_titles = obj["title_guesses"]
         oq = known_titles[0] if len(objectives) > 1 and known_titles else obj["query"]
-        if oq and (len(oq.split()) >= 2 or len(oq) >= 5) and oq not in queries:
+        if oq and (len(oq.split()) >= 2 or len(oq) >= 5 or (len(objectives) > 1 and oq == obj["label"] and len(oq) >= 3)) and oq not in queries:
             queries.append(oq)
 
     # Seed list of well-known papers for deterministic fallback guidance when enabled
-    if getattr(settings, "SEED_PAPERS_ENABLED", True):
+    if getattr(settings, "SEED_PAPERS_ENABLED", True) and not any(
+        obj["label"] in obj["source_targets"] for obj in objectives
+    ):
         lower_q = (core_question or question).lower()
         for pat, seed_qs, seed_titles in _CANONICAL_SEEDS:
             if "transformer" in pat.pattern and "attention" in pat.pattern:

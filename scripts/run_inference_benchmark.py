@@ -65,7 +65,7 @@ async def main():
     print(f"- contradicted claims:      {inv.contradicted_claims}")
     print(f"- insufficient claims:      {inv.insufficient_claims}")
     print(f"- citation integrity:       {inv.citation_integrity}%")
-    print(f"- evidence coverage:        {inv.evidence_coverage}%")
+    print(f"- candidate claims verified: {inv.evidence_coverage}%")
     print(f"- research depth:           {inv.research_depth}%")
     print(f"- research confidence:      {inv.research_confidence}")
     print(f"- source failures / status: {json.dumps(inv.source_status or {}, indent=2)}")

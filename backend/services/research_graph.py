@@ -659,7 +659,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         "reason": "not_factual_lookup",
     }
 
-    if intent == "factual_lookup" or len(expected_titles) == 1:
+    if intent == "factual_lookup" or (len(expected_titles) == 1 and len(state.get("objectives") or []) <= 1):
         anchor_paper, enriched_candidates, anchor_debug = await select_anchor_paper(
             enriched_candidates,
             expected_titles,
@@ -694,7 +694,11 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         ranked = {p.canonical_id or p.id: p for p in ranked_papers}
         for key in previous:
             previous[key] = ranked.get(key, previous[key])
-        ranked_papers = [*previous.values(), *(paper for key, paper in ranked.items() if key not in previous)]
+        # A retry can recover the original work for a previously missing
+        # subject. Do not let older supporting papers displace those results.
+        leading = list(ranked)[:max(1, len(objectives))]
+        priority = dict.fromkeys([*leading, *previous, *ranked])
+        ranked_papers = [ranked.get(key) or previous[key] for key in priority]
         ranked_papers = [p.model_copy(deep=True) for p in ranked_papers[:settings.DEPTH_COUNTS.get(depth.value, 12)]]
         for index, paper in enumerate(ranked_papers, 1):
             paper.id = f"paper-{index}"
@@ -782,6 +786,7 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         _single_anchor_fast = bool(
             anchor_paper is not None
             and intent == "factual_lookup"
+            and anchor_debug.get("anchor_confidence") == "high"
             and anchor_debug.get("anchor_rule") in ("exact_title_in_question", "exact_title_guess")
             and is_single_paper_lookup(question)
         )
@@ -817,10 +822,11 @@ async def rerank_fetch_node(state: ResearchState) -> Dict[str, Any]:
         if not enriched_papers and _single_anchor_fast and anc_acq and any(p is anchor_paper for p in ranked_papers):
             # A failed or short anchor has already exhausted its acquisition attempt.
             others = [p for p in ranked_papers if p is not anchor_paper]
-            _, other_records = await extract_passages_with_telemetry(
+            other_papers, other_records = await extract_passages_with_telemetry(
                 others, max_workers=settings.MAX_PDF_WORKERS, timeout_per_paper=pdf_timeout,
             )
-            enriched_papers = ranked_papers
+            enriched_papers = list(other_papers)
+            enriched_papers.insert(ranked_papers.index(anchor_paper), anc_p or anchor_paper)
             acquisition_records = list(other_records)
             acquisition_records.insert(ranked_papers.index(anchor_paper), anc_acq[0])
         elif not enriched_papers:
@@ -964,11 +970,13 @@ async def verify_claims_node(state: ResearchState) -> Dict[str, Any]:
             anchor_paper_id=anchor_id,
             objectives=objectives,
             anchor_by_objective=anchor_by_objective,
+            anchor_confidence=(state.get("anchor_debug") or {}).get("anchor_confidence", "high"),
             focus_dimensions=state.get("focus_dimensions"),
             prior_evidence=state.get("evidence_records"),
         )
 
-    verified = [c for c in citations if c.status in (CitationStatus.VERIFIED, CitationStatus.PARTIALLY_SUPPORTED)]
+    # Only fully verified claims are eligible for synthesis.
+    verified = [c for c in citations if c.status == CitationStatus.VERIFIED]
     verified_count = sum(1 for c in citations if c.status == CitationStatus.VERIFIED)
     partial_count = sum(1 for c in citations if c.status == CitationStatus.PARTIALLY_SUPPORTED)
 
@@ -1511,12 +1519,25 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
             status = "generation_error"
             failure_reason = "The report did not pass the final evidence audit."
             report = None
-        elif latest_audit.supported_claims_count == 0:
+        elif latest_audit.supported_claims_count <= latest_audit.structured_claims_count:
             status = "insufficient_evidence"
             failure_reason = "No supported claims remained after the final evidence audit."
         elif status == "insufficient_evidence":
             status = "completed_with_warnings"
             status_reasons = ["The final audit verified detailed evidence after the draft answer had insufficient support."]
+
+    # Freeze before deciding publication status. Repairs can remove the only
+    # statement supporting an objective, even when all remaining claims pass.
+    if report is not None and latest_audit is not None:
+        freeze_audited_report(report, latest_audit)
+        debug_info["post_audit"] = latest_audit.model_dump()
+        debug_info["concept_coverage"] = report.concept_coverage
+        if report.missing_objectives and status in ("completed", "completed_with_warnings"):
+            status = "completed_with_warnings"
+            status_reasons.append(f"Insufficient verified evidence for {', '.join(report.missing_objectives)}.")
+        if any(d.status != "supported" for cov in report.objective_coverage.values() for d in cov.dimensions.values()) and status == "completed":
+            status = "completed_with_warnings"
+            status_reasons.append("Some required evidence dimensions remain unresolved.")
 
     has_unresolved_gaps = any(t.status in ("verified_absence", "unverified", "missing") for t in missing_traces)
     if latest_audit is not None and not latest_audit.passed:
@@ -1528,7 +1549,7 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
     elif budget_exceeded_flag and not (getattr(report, "findings", None)):
         publication_status = "failed"
         publication_path = "budget_timeout"
-    elif status == "insufficient_evidence" and not (latest_audit and latest_audit.supported_claims_count > 0):
+    elif status == "insufficient_evidence":
         publication_status = "failed" if not (report and report.findings) else "partial"
         publication_path = "insufficient_evidence"
     elif has_unresolved_gaps or status == "completed_with_warnings" or bool(getattr(report, "missing_objectives", None)) or bool(getattr(report, "insufficient_evidence", None)):
@@ -1553,14 +1574,6 @@ def publish_telemetry_node(state: ResearchState) -> Dict[str, Any]:
         ]
         report.missing_requirement_traces = missing_traces
         report.conflicting_findings = conflicting_findings
-        if latest_audit is not None:
-            freeze_audited_report(report, latest_audit)
-        if report.missing_objectives and status in ("completed", "completed_with_warnings"):
-            status = "completed_with_warnings"
-            status_reasons.append(f"Insufficient verified evidence for {', '.join(report.missing_objectives)}.")
-        if any(d.status != "supported" for cov in report.objective_coverage.values() for d in cov.dimensions.values()) and status == "completed":
-            status = "completed_with_warnings"
-            status_reasons.append("Some required evidence dimensions remain unresolved.")
 
     debug_info["publication_status"] = publication_status
     debug_info["publication_path"] = publication_path
@@ -1718,7 +1731,7 @@ def route_after_verify(state: ResearchState) -> Literal["write_report", "rewrite
 
     has_enough_global = verified_count >= min_required
     objectives = state.get("objectives") or []
-    missing_objs = objectives_without_required_evidence(state) if len(objectives) > 1 else []
+    missing_objs = objectives_without_required_evidence(state) if objectives else []
 
     if has_enough_global and not missing_objs:
         return "write_report"

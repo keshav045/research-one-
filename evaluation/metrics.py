@@ -10,12 +10,13 @@ Retrieval metrics:
   - NDCG@K            Is ranking quality good across multiple relevant papers?
 
 Evidence metrics:
-  - Evidence Precision  How much retrieved evidence is actually useful/supporting?
+  - Evidence Precision  How many verified passages match labeled passage IDs?
   - Evidence Recall     How much of the labeled supporting evidence was recovered?
 
 Citation metrics:
   - Citation Precision  How many citations actually support their claims?
-  - Citation Recall     How many important claims are adequately cited?
+  - Citation Recall     What fraction of audited statements are supported?
+  - Cited papers        How well do the references match the labeled papers?
 
 Report-quality metrics:
   - Unsupported Claim Rate  How often does the report assert something unsupported?
@@ -29,6 +30,7 @@ Infrastructure metrics:
 from __future__ import annotations
 
 import math
+from itertools import zip_longest
 from typing import Any, Collection, Dict, Optional, Sequence, Set
 
 
@@ -85,11 +87,13 @@ def compute_ndcg_at_k(
     if not ground_truth:
         return 1.0
 
-    # DCG
+    # Keep the original ranks but award each relevant paper only once.
     dcg = 0.0
+    seen: set[str] = set()
     for rank, item in enumerate(retrieved[:k], start=1):
-        rel = 1.0 if item in ground_truth else 0.0
-        dcg += rel / math.log2(rank + 1)
+        if item in ground_truth and item not in seen:
+            seen.add(item)
+            dcg += 1.0 / math.log2(rank + 1)
 
     # Ideal DCG (IDCG): all relevant items at the top positions
     ideal_hits = min(len(ground_truth), k)
@@ -101,9 +105,9 @@ def compute_ndcg_at_k(
 # ── Evidence Metrics ──────────────────────────────────────────────────────────
 
 def compute_evidence_precision(verified_claims: int, candidate_claims: int) -> float:
-    """Precision of the evidence pipeline: verified claims / all candidate claims.
+    """Legacy helper for verification yield (verified claims / candidate claims).
 
-    High precision means the relevance + provenance gate is selective.
+    Passage precision requires independent passage labels.
 
     Returns:
         Float in [0, 1]; 0.0 if no candidates were produced.
@@ -295,21 +299,76 @@ def summarize_metrics(
     return res
 
 
-def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_seconds: float = 0.0) -> dict:
+def _gold_labels(item: Dict[str, Any]) -> Dict[str, tuple[float, set[str]]]:
+    """Return one relevance grade and a set of identifiers per labeled paper."""
+    from backend.services.ranker import normalize_paper_title
+    labels = {}
+    if item.get("gold_papers"):
+        for paper in item["gold_papers"]:
+            canonical_id = (paper.get("canonical_id") or "").lower().strip()
+            title = normalize_paper_title(paper.get("title") or "")
+            aliases = {alias for alias in (canonical_id, f"title:{title}" if title else "") if alias}
+            if aliases:
+                labels[canonical_id or f"title:{title}"] = (float(paper.get("relevance", 2.0)), aliases)
+        return labels
+
+    # Legacy dataset lists identifiers in paper order.
+    for arxiv_id, doi, title in zip_longest(
+        item.get("expected_arxiv", []), item.get("expected_dois", []), item.get("expected_titles", []), fillvalue=""
+    ):
+        title = normalize_paper_title(title)
+        aliases = [f"{prefix}:{value.lower().strip()}" for prefix, value in (
+            ("arxiv", arxiv_id), ("doi", doi), ("title", title),
+        ) if value]
+        if aliases:
+            labels[aliases[0]] = (2.0 if arxiv_id or doi else 1.0, set(aliases))
+    return labels
+
+
+def _match_gold_key(paper: Any, labels: Dict[str, tuple[float, set[str]]]) -> str:
+    from backend.services.ranker import _extract_arxiv_id, _extract_doi, normalize_paper_title
+
+    paper_id = (paper.canonical_id or paper.id).lower().strip()
+    arxiv_id = _extract_arxiv_id(paper) or ""
+    doi = _extract_doi(paper) or paper.doi
+    identifiers = {paper_id, f"arxiv:{arxiv_id.lower()}", f"doi:{doi.lower().strip()}"}
+    for key, (_, aliases) in labels.items():
+        if identifiers & aliases:
+            return key
+    title_alias = f"title:{normalize_paper_title(paper.title)}"
+    return next((key for key, (_, aliases) in labels.items() if title_alias in aliases), paper_id)
+
+
+def _score_retrieval(papers: Sequence[Any], item: Dict[str, Any]) -> tuple[dict, dict, Optional[int]]:
+    labels = _gold_labels(item)
+    grades = {key: grade for key, (grade, _) in labels.items()}
+    targets = {key for key, grade in grades.items() if grade > 0}
+    ranked_ids = [_match_gold_key(paper, labels) for paper in papers]
+    ndcg = compute_graded_ndcg_at_k(ranked_ids, grades, k=10)
+    scores = {
+        "recall_at_5": compute_recall_at_k_honest(ranked_ids, targets, k=5),
+        "recall_at_10": compute_recall_at_k_honest(ranked_ids, targets, k=10),
+        "mrr": round(compute_mrr(ranked_ids, targets), 4) if targets else None,
+        "ndcg_at_10": ndcg if targets else None,
+    }
+    detailed = {
+        "precision_at_10": compute_precision_at_k(ranked_ids, targets, k=10),
+        "recall_at_10_honest": compute_recall_at_k_honest(ranked_ids, targets, k=10),
+        "graded_ndcg_at_10": ndcg,
+        "gold_ids": sorted(targets),
+        "ranked_paper_ids": ranked_ids[:10],
+    }
+    hit_rank = next((rank for rank, paper_id in enumerate(ranked_ids, 1) if paper_id in targets), None)
+    return scores, detailed, hit_rank
+
+
+def extract_investigation_metrics(
+    inv: Any, ground_truth_item: dict, latency_seconds: float = 0.0, *, ranked_papers: Optional[Sequence[Any]] = None,
+) -> dict:
     """Extract full grounding, citation, and retrieval metrics from an end-to-end investigation run."""
     candidate_claims = getattr(inv, "candidate_claims", 0) or 0
     verified_claims = getattr(inv, "verified_claims", 0) or 0
-    insufficient_claims = getattr(inv, "insufficient_claims", 0) or 0
-
-    evidence_precision = compute_evidence_precision(verified_claims, candidate_claims)
-    unsupported_rate = compute_unsupported_claim_rate(insufficient_claims, candidate_claims)
-
-    raw_denom = getattr(inv, "integrity_denominator", 0) or 0
-    citation_integrity = getattr(inv, "citation_integrity", 0.0) or 0.0
-    citation_precision = min(1.0, max(0.0, citation_integrity / 100.0)) if raw_denom > 0 or citation_integrity > 0 else 0.0
-
-    evidence_cov = getattr(inv, "evidence_coverage", 0.0) or 0.0
-    citation_recall = min(1.0, max(0.0, evidence_cov / 100.0))
+    verification_yield = compute_evidence_precision(verified_claims, candidate_claims) if candidate_claims else None
 
     report = getattr(inv, "report", None)
     refs = getattr(report, "references", []) if report else []
@@ -340,47 +399,34 @@ def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_sec
     full_report_text = " ".join(report_text_parts)
     facet_cov = compute_facet_coverage(full_report_text, expected_facets)
 
-    gold_entries = ground_truth_item.get("gold_papers") or []
-    ground_truth_keys = set(
-        ground_truth_item.get("expected_arxiv", [])
-        + ground_truth_item.get("expected_dois", [])
-        + [t.lower().strip() for t in ground_truth_item.get("expected_titles", [])]
-        + [str(g.get("canonical_id", "")).lower().strip() for g in gold_entries if isinstance(g, dict) and g.get("canonical_id")]
-    )
-
-    hit = False
-    for r in refs:
-        t = getattr(r, "title", "").lower().strip()
-        doi = getattr(r, "doi", "").lower().strip()
-        arxiv = (getattr(r, "arxiv_id", None) or "").lower().strip()
-        cid = (getattr(r, "canonical_id", "") or "").lower().strip()
-        if any(gk in t or (doi and gk == doi) or (arxiv and gk == arxiv) or (cid and gk == cid) for gk in ground_truth_keys if gk):
-            hit = True
-            break
-
-    evidence_recall = 1.0 if hit else 0.0
-
-    base = summarize_metrics(
-        recall_5=1.0 if hit else 0.0,
-        recall_10=1.0 if hit else 0.0,
-        mrr=1.0 if hit else 0.0,
-        ndcg_10=1.0 if hit else 0.0,
-        evidence_precision=evidence_precision,
-        evidence_recall=evidence_recall,
-        citation_precision=citation_precision,
-        citation_recall=citation_recall,
-        unsupported_claim_rate=unsupported_rate,
-        source_diversity=source_diversity,
-        pdf_success_rate=pdf_success or 0.0,
-        latency_seconds=latency_seconds,
-        facet_coverage=facet_cov,
-    )
-    base["pdf_success_rate"] = pdf_success
-    if not report_text_parts or not expected_facets:
-        base["facet_coverage"] = None
+    # A bibliography is not a ranked search result. Missing rankings cannot
+    # establish a hit, and multiple aliases identify only one gold paper.
+    scores, details, hit_rank = _score_retrieval(ranked_papers or [], ground_truth_item)
+    if ranked_papers is None:
+        scores = {key: None for key in scores}
+        details = {"gold_ids": details["gold_ids"]}
+    targets = set(details["gold_ids"])
+    labels = _gold_labels(ground_truth_item)
+    cited = {_match_gold_key(p, labels) for p in refs}
+    hits = len(cited & targets)
+    gold_passages = set(ground_truth_item.get("expected_passage_ids") or [])
+    recovered = {
+        r["passage_id"] for r in (getattr(inv, "debug", None) or {}).get("evidence_records", [])
+        if r.get("verdict") == "verified" and r.get("passage_id")
+    }
+    base = {
+        **scores,
+        "hit_rank": hit_rank,
+        "evidence_precision": round(len(recovered & gold_passages) / len(recovered), 4) if gold_passages and recovered else None,
+        "evidence_recall": round(compute_evidence_recall(recovered, gold_passages), 4) if gold_passages else None,
+        "source_diversity": source_diversity,
+        "latency_seconds": round(latency_seconds, 3),
+        "pdf_success_rate": pdf_success,
+        "facet_coverage": round(facet_cov, 4) if report_text_parts and expected_facets else None,
+    }
 
     # Honest v2 metrics preserving None/N/A semantics on empty denominators
-    audit = getattr(inv, "audit_results", None)
+    audit = getattr(inv, "audit_results", None) or getattr(report, "audit_snapshot", None)
     cov_obj = getattr(inv, "coverage_by_objective", None) or {}
     cov_total = len(cov_obj)
     cov_covered = sum(1 for v in cov_obj.values() if getattr(v, "status", "MISSING") != "MISSING")
@@ -410,9 +456,18 @@ def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_sec
                 "numerical_check": e.numerical_check,
             }
             for e in report.evidence_appendix
+            if audit and e.claim_id in audit.published_evidence_ids
         ]
 
+    links = getattr(audit, "citation_links_count", 0)
+    base["citation_precision"] = round(compute_citation_precision(audit.supporting_citation_links_count, links), 4) if links else None
+    base["citation_recall"] = round(compute_citation_recall(sup_cnt, audited_cnt), 4) if audited_cnt else None
+    base["unsupported_claim_rate"] = round((unsup_cnt + contra_cnt) / audited_cnt, 4) if audit and audited_cnt else None
     base["v2_metrics"] = {
+        **details,
+        "verification_yield": verification_yield,
+        "cited_paper_precision": round(hits / len(cited), 4) if targets and cited else None,
+        "cited_paper_recall": round(hits / len(targets), 4) if targets else None,
         "full_text_success_rate": pdf_success,
         "citation_validity": compute_citation_validity(sup_cnt, audited_cnt),
         "objective_coverage": compute_objective_coverage(cov_covered, cov_total),
@@ -429,7 +484,6 @@ def extract_investigation_metrics(inv: Any, ground_truth_item: dict, latency_sec
             "unsupported": unsup_cnt,
             "contradicted": contra_cnt,
         },
-        "gold_ids": sorted(ground_truth_keys),
         "cited_paper_ids": ref_ids,
         "final_claim_links": final_claim_links,
     }

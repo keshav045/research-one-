@@ -277,6 +277,12 @@ def _is_verified_source_claim(hypothesis: str, cit: Citation, field: Optional[st
     return matches_verified_report_claim(hypothesis, cit)
 
 
+def source_credit(paper: Paper, badge: int) -> str:
+    """Render a bibliographic line from the actual reference, separate from claims."""
+    year = f" ({paper.publicationYear})" if paper.publicationYear else ""
+    return f'The paper is “{paper.title}”{year} [{badge}].'
+
+
 def audit_final_report(
     report: ResearchReport,
     citations: list[Citation],
@@ -363,6 +369,14 @@ def audit_final_report(
             continue
 
         if not location and _is_nonfactual_framing(clean_sent):
+            nonfactual_count += 1
+            continue
+        if section_name == "executiveSummary" and any(
+            clean_sent == source_credit(ref, idx) and paper_id_to_cites.get(ref.id)
+            for idx, ref in enumerate(references, 1)
+        ):
+            # Check the exact title, year and badge against the bibliography.
+            # Bibliographic metadata alone cannot establish an answer.
             nonfactual_count += 1
             continue
 

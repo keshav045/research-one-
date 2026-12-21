@@ -87,7 +87,9 @@ async def _run_case(case: Dict[str, Any], use_offline_llm: bool = True) -> Dict[
     async def fake_retrieve(*args, **kwargs):
         return [p.model_copy(deep=True) for p in case_papers]
 
-    async def fake_extract_with_telemetry(ranked: List[Paper], max_workers: int = 4):
+    async def fake_extract_with_telemetry(
+        ranked: List[Paper], max_workers: int = 4, timeout_per_paper: float = 0,
+    ):
         by_id = {p.id: p for p in case_papers}
         out_papers: List[Paper] = []
         acq: List[AcquisitionRecord] = []
@@ -175,7 +177,7 @@ async def _run_case(case: Dict[str, Any], use_offline_llm: bool = True) -> Dict[
         papers_discovered=len(case_papers),
         unique_papers=len(case_papers),
         relevant_papers=len(res.get("ranked_papers") or []),
-        full_text_papers=sum(1 for p in (res.get("ranked_papers") or []) if not getattr(p, "is_abstract_only", False)),
+        full_text_papers=sum(r.status == "full_text" for r in res.get("acquisition_records") or []),
         passages_total=res.get("passages_total", 0),
         report=rep,
         createdAt=now_iso,

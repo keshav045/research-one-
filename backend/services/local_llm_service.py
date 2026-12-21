@@ -38,7 +38,7 @@ from ..models.schemas import (
     ResearchReport,
 )
 from .nli_verifier import extract_benchmark_names, verified_locator_answers, verified_table_differences, verify_answer_sentences
-from .query_planner import is_single_paper_lookup, ranked_metrics
+from .query_planner import is_origin_lookup, is_single_paper_lookup, ranked_metrics
 from .evidence import (
     classify_source_text_type,
     evidence_dimensions,
@@ -324,6 +324,7 @@ def _clean_malformed_sentence(text: str) -> str:
 def _normalize_third_person_claim(text: str, citation: Optional[Citation] = None) -> str:
     """Rewrite unattributed leading first-person phrasing into attributed third-person prose."""
     cleaned = _clean_malformed_sentence(strip_internal_pdf_citations(text))
+    cleaned = cleaned.translate(str.maketrans({"ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", "ﬄ": "ffl"}))
     if not cleaned:
         return ""
     author_label = "The authors"
@@ -334,6 +335,8 @@ def _normalize_third_person_claim(text: str, citation: Optional[Citation] = None
 
     cleaned = re.sub(r"^(?:In\s+this\s+(?:paper|work|study),?\s+)?[Ww]e\s+", f"{author_label} ", cleaned, count=1)
     cleaned = re.sub(r"^Here,?\s+[Ww]e\s+", f"{author_label} ", cleaned, count=1)
+    cleaned = re.sub(r",\s+we\s+", ", the authors ", cleaned)
+    cleaned = re.sub(r"^To the best of our knowledge,\s*(?:however,\s*)?", "To the best of the authors' knowledge, ", cleaned, flags=re.I)
     cleaned = re.sub(r"^[Oo]ur\s+(experiments|results|evaluation|method|approach|framework|model|findings|analysis)\b", r"The authors' \1", cleaned, count=1)
     cleaned = re.sub(r"^[Tt]his\s+(?:paper|work|study)\s+", f"{author_label} ({getattr(citation, 'year', '') or 'n.d.'}) ", cleaned, count=1) if citation else cleaned
     return re.sub(r"\s+", " ", cleaned).strip()
@@ -445,9 +448,15 @@ async def generate_plain_answer(
     distinct_papers = {c.paperId for c in verified_citations if c.status == CitationStatus.VERIFIED}
     n_papers = len(distinct_papers)
     if q_type != "factual_lookup" and n_papers <= 1:
-        first_c = verified_citations[0]
-        ref_num = ref_index.get(first_c.paperId) if ref_index else getattr(first_c, "badgeNumber", None)
-        claim_text = _cited_claim(first_c, ref_num)
+        # One paper may contain a complete within-study comparison.
+        # Preserve a result for each method before qualifying generalizability.
+        by_objective = {}
+        for c in verified_citations:
+            by_objective.setdefault(c.objective_id, c)
+        claim_text = ". ".join(
+            _cited_claim(c, ref_index.get(c.paperId) if ref_index else c.badgeNumber)
+            for c in by_objective.values()
+        )
         gap_s = _gap_sentence_for_traces()
         limitation_note = (
             f"Research coverage is insufficient to answer this question in general: {gap_s}"
@@ -841,6 +850,7 @@ def build_evidence_appendix(
                 verdict="verified",
                 nli_label=nli_label,
                 verification_basis=("Literal source quotation" if c.support_type == "quote" else
+                                    "Verbatim source match" if nli_label == "exact_source" else
                                     "Semantic entailment" if c.support_type == "semantic" else
                                     "Verbatim source match" if nli_label and nli_label != "entails" else None),
                 entailment_score=c.entailmentScore if nli_label in (None, "entails") else None,
@@ -894,6 +904,36 @@ def build_comparison_table(papers: list[Paper], citations: list[Citation]) -> li
     return rows
 
 
+def _origin_findings(citations: list[Citation]) -> list[Citation]:
+    """Lead with the authors' contribution, then explain how it works."""
+    def priority(c: Citation) -> int:
+        text = c.claim
+        if re.search(r"[•|]|\b(?:fig(?:ure)?|eqn?)\.?\s*\(?\d|^Table \w+ reports columns", text, re.I):
+            return 3
+        if re.match(r"^(?:In this (?:work|paper),?\s+)?We (?:introduce|propose|present|develop)\b", text, re.I):
+            return 0
+        if re.search(r"\b(?:based on|by using|instead of|reformulate|combines?|where the|relies on|consists of|pretraining|pre-training|predict(?:ion)?|mechanism)\b", text, re.I):
+            return 1
+        return 2
+
+    ordered = sorted(citations, key=priority)
+    # Repeated abstract/introduction descriptions often crowd out details.
+    selected = []
+    seen_terms = []
+    for c in ordered:
+        tier = priority(c)
+        if selected and (tier == 0 or tier == 3):
+            continue
+        if selected and not re.search(r'[.?!]["”)]?$', c.claim.strip()):
+            continue
+        terms = set(re.findall(r"\w{4,}", c.claim.casefold()))
+        if terms and any(len(terms & other) >= 0.8 * len(terms | other) for other in seen_terms):
+            continue
+        selected.append(c)
+        seen_terms.append(terms)
+    return selected
+
+
 async def synthesize_report(
     question: str,
     depth: ResearchDepth,
@@ -928,6 +968,13 @@ async def synthesize_report(
 
     paper_ids = {paper.id for paper in papers}
     citations = [c for c in citations if c.status == CitationStatus.VERIFIED and c.paperId in paper_ids]
+    origin = bool(
+        is_origin_lookup(question) and anchor_paper and anchor_confidence == "high"
+        and citations and all(c.paperId == anchor_paper.id for c in citations)
+        and len((debug_info or {}).get("objectives") or []) <= 1
+    )
+    if origin and not re.search(r"\b(?:table|section|appendix|accuracy|latency|performance|results?|scores?)\b", question, re.I):
+        citations = _origin_findings(citations)
     requested_ranked_metrics = ranked_metrics(question)
     ranked_table_lookup = requested_ranked_metrics and is_single_paper_lookup(question) and re.search(r"\btable\b", question, re.I)
     if ranked_table_lookup:
@@ -978,12 +1025,12 @@ async def synthesize_report(
     ref_index = {p.id: idx + 1 for idx, p in enumerate(references)}
     for c in citations:
         c.badgeNumber = ref_index.get(c.paperId) or 0
-    comparison_table = build_comparison_table(papers, citations)
+    comparison_table = [] if origin else build_comparison_table(papers, citations)
 
     dbg = debug_info or {}
     objectives = list(dbg.get("objectives") or [])
     evidence_records = list(dbg.get("evidence_records") or [])
-    method_comparison = build_method_comparison(papers, citations, evidence_records, objectives, ref_index, question=question)
+    method_comparison = [] if origin else build_method_comparison(papers, citations, evidence_records, objectives, ref_index, question=question)
     evidence_appendix = build_evidence_appendix(papers, citations, evidence_records, ref_index)
     comparison_statements = {
         getattr(row, field) for row in method_comparison
@@ -1084,8 +1131,8 @@ async def synthesize_report(
         anchor_paper=anchor_paper,
         first_sentence=first_sentence,
     )
-    retained_claims_count = sum(1 for d in verified_details if d.get("type") in ("claim", "qualification"))
-    if retained_claims_count == 0 and citations and writer_provider != "honest_reporting_system":
+    # A caveat may survive even when every factual sentence was rejected.
+    if not any(d.get("type") == "claim" for d in verified_details) and citations and writer_provider != "honest_reporting_system":
         fallback_sents = []
         seen_fb = set()
         for c in citations[:6]:
@@ -1097,13 +1144,22 @@ async def synthesize_report(
                 r_num = ref_index.get(c.paperId) or getattr(c, "badgeNumber", None)
                 fallback_sents.append(f"{_cited_claim(c, r_num)}.")
         if fallback_sents:
+            fallback_sents.extend(d["sentence"] for d in verified_details if d.get("type") == "qualification")
             fb_raw = " ".join(fallback_sents)
-            verified_answer, integrity, verified_details, removed_details = verify_answer_sentences(
+            fb_answer, fb_integrity, fb_verified, fb_removed = verify_answer_sentences(
                 answer_text=fb_raw,
                 citations=citations,
                 anchor_paper=anchor_paper,
                 first_sentence=first_sentence,
             )
+            if any(d.get("type") == "claim" for d in fb_verified):
+                verified_answer, integrity, verified_details = fb_answer, fb_integrity, fb_verified
+                removed_details.extend(fb_removed)
+                warning = "The draft had no supported claims. The answer uses rechecked source statements."
+                retrieval_warnings.append(warning)
+                if debug_info is not None:
+                    debug_info["answer_fallback"] = "verified_source_statements"
+                    debug_info.setdefault("llm_warnings", []).append(warning)
     if debug_info is not None:
         debug_info["n_citations"] = len(citations)
         debug_info["verified_sentences"] = verified_details
@@ -1366,7 +1422,11 @@ async def synthesize_report(
 
     if not exec_sents_clean:
         exec_sents_clean.append(f"Evidence gaps prevented verifying a direct answer for \"{question}\"; inspect the verified sources and limitations below.")
-    exec_summary = " ".join(exec_sents_clean if ranked_table_lookup else exec_sents_clean[:3])
+    summary_limit = max(3, min(5, len(objectives)))
+    summary_sents = exec_sents_clean if ranked_table_lookup else exec_sents_clean[:summary_limit]
+    if gap_notes and exec_sents_clean[-1] not in summary_sents and gap_notes[0][:-1].casefold() in exec_sents_clean[-1].casefold():
+        summary_sents.append(exec_sents_clean[-1])
+    exec_summary = " ".join(summary_sents)
     exec_summary = _clean_section_citations(exec_summary)
 
     # Cross-section deduplication: keep exec_summary intact and drop any overlapping sentences > 38 chars from findings
@@ -1393,10 +1453,19 @@ async def synthesize_report(
             ]
             if kept_ps:
                 new_txt = " ".join(kept_ps)
-                new_paras.append(ReportParagraph(text=new_txt, citations=p.citations))
+                kept_badges = {int(n) for n in re.findall(r"\[(\d+)\]", new_txt)}
+                kept_cites = [c for c in p.citations if c.badgeNumber in kept_badges and
+                              not any(k in exec_norm_keys for k in _norm_s_pair(_cited_claim(c, c.badgeNumber)))]
+                new_paras.append(ReportParagraph(text=new_txt, citations=kept_cites))
         if new_paras:
             deduped_findings.append(ReportSection(sectionTitle=sec.sectionTitle, paragraphs=new_paras))
     findings = deduped_findings
+    if origin and anchor_paper.title.casefold() not in exec_summary.casefold():
+        from .report_validator import source_credit
+        badge = ref_index[anchor_paper.id]
+        credit = source_credit(anchor_paper, badge)
+        if f"[{badge}]" in exec_summary and len(split_into_sentences(credit)) == 1:
+            exec_summary = f"{credit} {exec_summary}"
 
     if debug_info is not None:
         debug_info["concept_coverage"] = concept_coverage_map

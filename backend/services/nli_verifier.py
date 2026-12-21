@@ -795,8 +795,6 @@ def _extract_premise_for_citation(cit: Any, target_hint: str = "") -> str:
             reverse=True,
         )[:4]
         excerpt = " | ".join(list(dict.fromkeys([*header_lines, *scored_body])))
-        excerpt = re.sub(r"\b(\d+(?:\.\d+)?)M\b", r"\1M (\1 million)", excerpt)
-        excerpt = re.sub(r"\b(\d+(?:\.\d+)?)B\b", r"\1B (\1 billion)", excerpt)
         return excerpt
 
     sents = split_into_sentences(passage)
@@ -818,8 +816,6 @@ def _extract_premise_for_citation(cit: Any, target_hint: str = "") -> str:
     start_idx = max(0, best_idx - 1)
     end_idx = min(len(sents), best_idx + 2)
     excerpt = " ".join(sents[start_idx:end_idx])
-    excerpt = re.sub(r"\b(\d+(?:\.\d+)?)M\b", r"\1M (\1 million)", excerpt)
-    excerpt = re.sub(r"\b(\d+(?:\.\d+)?)B\b", r"\1B (\1 billion)", excerpt)
     sec_num = getattr(cit, "section_number", None)
     sec_name = getattr(cit, "section", None) or ""
     if sec_num and re.search(r"\b(?:section|sec\.?)\s+" + re.escape(str(sec_num)), hint, re.I):
@@ -898,7 +894,10 @@ def report_evidence_premise(hypothesis: str, citations: list[Any]) -> tuple[str,
 
 def contextual_report_premise(premise: str, hypothesis: str, src_tags: list[str]) -> str:
     """Add source identity and independently checked arithmetic for NLI."""
-    nli_premise = premise
+    # Expand abbreviations only for the model. Repeating a value in the raw
+    # premise changes the ordered measurements used by the numerical check.
+    nli_premise = re.sub(r"\b(\d+(?:\.\d+)?)M\b", r"\1 million", premise)
+    nli_premise = re.sub(r"\b(\d+(?:\.\d+)?)B\b", r"\1 billion", nli_premise)
     if src_tags:
         nli_premise = f"[Source: {' | '.join(src_tags[:2])}] {nli_premise}"
     diffs_for_nli = _find_verified_numeric_differences(

@@ -1578,7 +1578,7 @@ def build_diagnostic_counters(
         r.paper_id for r in acquisition_records
         if r.evidence_source == "abstract_only"
     } - full_text_ids
-    failed_ids = {r.paper_id for r in acquisition_records if r.evidence_source == "none"}
+    failed_ids = {r.paper_id for r in acquisition_records if r.status == "failed"}
 
     # Ensure unique count >= relevant and attempted consistent with records
     unique_count = len(canon_unique)

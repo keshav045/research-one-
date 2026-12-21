@@ -260,12 +260,17 @@ def _compute_metrics(
 
 def _count_uncited_sentences(report: ResearchReport) -> int:
     """Count substantive sentences that lack an inline citation marker."""
+    if report.audit_frozen and report.audit_snapshot is not None:
+        return len(report.audit_snapshot.missing_citation_ids)
+
     import re
     _CITE_RE = re.compile(r"\[\d+(?:,\s*\d+)*\]|\[cite-[^\]]+\]")
-    _SENT_RE = re.compile(r"(?<=[.?!])\s+")
 
     def _uncited_in(text: str) -> int:
-        sentences = _SENT_RE.split(text)
+        # Attach trailing badges to the preceding sentence before splitting,
+        # so "First claim. [1] Second claim." cannot cover both with one badge.
+        normalized = re.sub(r"([.?!])\s+((?:\[\d+(?:,\s*\d+)*\])+)", r" \2\1", text)
+        sentences = split_into_sentences(normalized)
         return sum(1 for s in sentences if len(s) > 20 and not _CITE_RE.search(s))
 
     count = 0
@@ -274,7 +279,7 @@ def _count_uncited_sentences(report: ResearchReport) -> int:
     for section in report.findings:
         for para in section.paragraphs:
             if not para.citations:
-                sentences = _SENT_RE.split(para.text)
+                sentences = split_into_sentences(para.text)
                 count += max(1, len([s for s in sentences if len(s) > 20]))
             else:
                 count += _uncited_in(para.text)

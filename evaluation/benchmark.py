@@ -12,12 +12,12 @@ full formal metric suite defined in Section 7 of the Engineering Audit Report
     - NDCG@10 (Normalized Discounted Cumulative Gain)
 
   Evidence:
-    - Evidence Precision (verified claims / candidate claims)
-    - Evidence Recall (recovered passages / labeled passages)
+    - Passage precision and recall against expected_passage_ids, when supplied
+    - Verification yield (verified claims / candidate claims)
 
   Citation:
-    - Citation Precision (valid [n] / total [n])
-    - Citation Recall (cited important claims / total important claims)
+    - Cited-paper precision and recall against labeled relevant papers
+    - Supported links / audited links and supported statements / audited statements
 
   Report quality:
     - Unsupported Claim Rate
@@ -33,6 +33,9 @@ Usage:
 
     # Run on first 5 questions only:
     python -m evaluation.benchmark --max 5
+
+    # Evaluate the full pipeline using cached sources and local models:
+    python -m evaluation.benchmark --offline --e2e --max 5
 
     # Run on a custom dataset:
     python -m evaluation.benchmark --dataset path/to/dataset.json
@@ -54,7 +57,6 @@ import sys
 import time
 import uuid
 from contextlib import nullcontext
-from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -66,20 +68,15 @@ if str(root_dir) not in sys.path:
 from backend.config import offline_evaluation
 from backend.models.schemas import Paper, ResearchDepth, ResearchSource
 from backend.services.paper_retrieval import retrieve_papers
-from backend.services.ranker import normalize_paper_title, rank_papers
+from backend.services.ranker import rank_papers
 from datetime import datetime, timezone
 from evaluation.metrics import (
+    _gold_labels, _match_gold_key, _score_retrieval,
     compute_facet_coverage,
-    compute_graded_ndcg_at_k,
-    compute_mrr,
     compute_percentile_latencies,
-    compute_precision_at_k,
-    compute_recall_at_k,
-    compute_recall_at_k_honest,
     compute_source_diversity,
     extract_investigation_metrics,
     format_metric_value,
-    summarize_metrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,70 +86,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
-
-
-# ─── Matching Helper ──────────────────────────────────────────────────────────
-
-def _gold_labels(item: Dict[str, Any]) -> Dict[str, tuple[float, set[str]]]:
-    """Return one relevance grade and a set of identifiers per labeled paper."""
-    labels = {}
-    if item.get("gold_papers"):
-        for paper in item["gold_papers"]:
-            canonical_id = (paper.get("canonical_id") or "").lower().strip()
-            title = normalize_paper_title(paper.get("title") or "")
-            aliases = {alias for alias in (canonical_id, f"title:{title}" if title else "") if alias}
-            if aliases:
-                labels[canonical_id or f"title:{title}"] = (float(paper.get("relevance", 2.0)), aliases)
-        return labels
-
-    # Legacy dataset lists identifiers in paper order.
-    for arxiv_id, doi, title in zip_longest(
-        item.get("expected_arxiv", []), item.get("expected_dois", []), item.get("expected_titles", []), fillvalue=""
-    ):
-        title = normalize_paper_title(title)
-        aliases = [f"{prefix}:{value.lower().strip()}" for prefix, value in (
-            ("arxiv", arxiv_id), ("doi", doi), ("title", title),
-        ) if value]
-        if aliases:
-            labels[aliases[0]] = (2.0 if arxiv_id or doi else 1.0, set(aliases))
-    return labels
-
-
-def _match_gold_key(paper: Paper, labels: Dict[str, tuple[float, set[str]]]) -> str:
-    from backend.services.ranker import _extract_arxiv_id, _extract_doi
-
-    paper_id = (paper.canonical_id or paper.id).lower().strip()
-    arxiv_id = _extract_arxiv_id(paper) or ""
-    doi = _extract_doi(paper) or paper.doi
-    identifiers = {paper_id, f"arxiv:{arxiv_id.lower()}", f"doi:{doi.lower().strip()}"}
-    for key, (_, aliases) in labels.items():
-        if identifiers & aliases:
-            return key
-    title_alias = f"title:{normalize_paper_title(paper.title)}"
-    return next((key for key, (_, aliases) in labels.items() if title_alias in aliases), paper_id)
-
-
-def _score_retrieval(papers: list[Paper], item: Dict[str, Any]) -> tuple[dict, dict, Optional[int]]:
-    labels = _gold_labels(item)
-    grades = {key: grade for key, (grade, _) in labels.items()}
-    targets = {key for key, grade in grades.items() if grade > 0}
-    ranked_ids = [_match_gold_key(paper, labels) for paper in papers]
-    ndcg = compute_graded_ndcg_at_k(ranked_ids, grades, k=10)
-    scores = {
-        "recall_at_5": round(compute_recall_at_k(ranked_ids, targets, k=5), 4),
-        "recall_at_10": round(compute_recall_at_k(ranked_ids, targets, k=10), 4),
-        "mrr": round(compute_mrr(ranked_ids, targets), 4),
-        "ndcg_at_10": ndcg or 0.0,
-    }
-    detailed = {
-        "precision_at_10": compute_precision_at_k(ranked_ids, targets, k=10),
-        "recall_at_10_honest": compute_recall_at_k_honest(ranked_ids, targets, k=10),
-        "graded_ndcg_at_10": ndcg,
-        "gold_ids": sorted(targets),
-        "ranked_paper_ids": ranked_ids[:10],
-    }
-    hit_rank = next((rank for rank, paper_id in enumerate(ranked_ids, 1) if paper_id in targets), None)
-    return scores, detailed, hit_rank
 
 
 def verify_release_gate(summary: Dict[str, Any]) -> List[str]:
@@ -293,17 +226,15 @@ async def _run_benchmark(
                         db.commit()
 
                 latency = time.perf_counter() - t0
-                metrics = extract_investigation_metrics(inv, item, latency_seconds=latency)
-                scores, retrieval_details, hit_rank = _score_retrieval(ranked_papers, item)
-                metrics.update(scores)
-                metrics["v2_metrics"].update(retrieval_details)
+                metrics = extract_investigation_metrics(inv, item, latency_seconds=latency, ranked_papers=ranked_papers)
+                hit_rank = metrics["hit_rank"]
                 candidates_found = inv.papersAnalyzed
                 if inv.status in ("failed", "generation_error"):
                     error = inv.failure_reason or inv.status
 
                 print(
                     f"  Status={inv.status}  Claims: {inv.verified_claims}/{inv.candidate_claims} verified  "
-                    f"Integrity={inv.citation_integrity}%  Coverage={inv.evidence_coverage}%  "
+                    f"Integrity={inv.citation_integrity}%  Verification yield={inv.evidence_coverage}%  "
                     f"Facets={format_metric_value(metrics['facet_coverage'])}  Latency={latency:.2f}s"
                 )
                 print()
@@ -347,6 +278,7 @@ async def _run_benchmark(
                     title_guesses=title_guesses,
                     depth=ResearchDepth.STANDARD,
                     anchor_paper=anchor_paper,
+                    objectives=plan.get("objectives"),
                 )
                 candidates_found = len(ranked_papers)
                 latency = time.perf_counter() - t0
@@ -359,34 +291,23 @@ async def _run_benchmark(
 
                 hit_str = f"Rank #{hit_rank}" if hit_rank else "Not in top results"
 
-                metrics = summarize_metrics(
-                    recall_5=scores["recall_at_5"],
-                    recall_10=scores["recall_at_10"],
-                    mrr=scores["mrr"],
-                    ndcg_10=scores["ndcg_at_10"],
-                    evidence_precision=1.0 if hit_rank else 0.0,
-                    evidence_recall=scores["recall_at_5"],
-                    citation_precision=0.0,
-                    citation_recall=0.0,
-                    unsupported_claim_rate=0.0,
-                    source_diversity=source_diversity,
-                    pdf_success_rate=0.0,
-                    latency_seconds=latency,
-                    facet_coverage=facet_cov,
-                )
-                metrics["v2_metrics"] = {
-                    **retrieval_details,
-                    "full_text_success_rate": None,
-                    "confusion_counts": {},
-                    "final_claim_links": [],
+                # A search-only run cannot measure claims, citations or PDF acquisition.
+                metrics = {
+                    **scores,
+                    "latency_seconds": round(latency, 3),
+                    "source_diversity": source_diversity,
+                    "facet_coverage": round(facet_cov, 4) if ranked_papers and item.get("expected_facets") else None,
+                    "evidence_precision": None, "evidence_recall": None,
+                    "citation_precision": None, "citation_recall": None,
+                    "unsupported_claim_rate": None, "pdf_success_rate": None,
+                    "v2_metrics": {
+                        **retrieval_details, "full_text_success_rate": None,
+                        "confusion_counts": {}, "final_claim_links": [],
+                    },
                 }
-                metrics["pdf_success_rate"] = None
-                if not ranked_papers or not item.get("expected_facets"):
-                    metrics["facet_coverage"] = None
-
                 print(
-                    f"  Recall@5={scores['recall_at_5']:.2f}  Recall@10={scores['recall_at_10']:.2f}  "
-                    f"MRR={scores['mrr']:.2f}  NDCG@10={scores['ndcg_at_10']:.2f}  "
+                    f"  Recall@5={format_metric_value(scores['recall_at_5'])}  Recall@10={format_metric_value(scores['recall_at_10'])}  "
+                    f"MRR={format_metric_value(scores['mrr'], False)}  NDCG@10={format_metric_value(scores['ndcg_at_10'], False)}  "
                     f"Hit={hit_str}  Facets={format_metric_value(metrics['facet_coverage'])}  "
                     f"Candidates={len(ranked_papers)}  Latency={latency:.2f}s"
                 )
@@ -395,14 +316,12 @@ async def _run_benchmark(
         except Exception as exc:
             logger.error("[Benchmark] Query %s failed: %s", q_id, exc, exc_info=True)
             latency = time.perf_counter() - t0
-            metrics = summarize_metrics(
-                recall_5=0.0, recall_10=0.0, mrr=0.0, ndcg_10=0.0,
-                evidence_precision=0.0, evidence_recall=0.0,
-                citation_precision=0.0, citation_recall=0.0,
-                unsupported_claim_rate=1.0, source_diversity=0.0,
-                pdf_success_rate=0.0, latency_seconds=latency,
-                facet_coverage=0.0,
-            )
+            metrics = dict.fromkeys((
+                "recall_at_5", "recall_at_10", "mrr", "ndcg_at_10", "evidence_precision",
+                "evidence_recall", "citation_precision", "citation_recall", "unsupported_claim_rate",
+                "source_diversity", "pdf_success_rate", "facet_coverage",
+            ))
+            metrics["latency_seconds"] = latency
             hit_rank = None
             candidates_found = 0
             error = str(exc) or type(exc).__name__
@@ -435,7 +354,7 @@ async def _run_benchmark(
         return sum(vals) / len(vals) if vals else 0.0
 
     def _mean_v2(key: str) -> Optional[float]:
-        vals = [r.get("v2_metrics", {}).get(key) for r in results if isinstance(r.get("v2_metrics", {}).get(key), (int, float))]
+        vals = [r["v2_metrics"][key] for r in results if not r["error"] and isinstance(r["v2_metrics"].get(key), (int, float))]
         return round(sum(vals) / len(vals), 4) if vals else None
 
     def _mean_observed(key: str) -> Optional[float]:
@@ -462,25 +381,27 @@ async def _run_benchmark(
         "difficulty_filter":       difficulty_filter,
         "total_duration_seconds":  round(total_duration, 2),
         # Retrieval
-        "mean_recall_at_5":        round(_mean("recall_at_5"), 4),
-        "mean_recall_at_10":       round(_mean("recall_at_10"), 4),
+        "mean_recall_at_5":        _mean_observed("recall_at_5"),
+        "mean_recall_at_10":       _mean_observed("recall_at_10"),
         "mean_precision_at_10":    _mean_v2("precision_at_10"),
-        "mean_mrr":                round(_mean("mrr"), 4),
-        "mean_ndcg_at_10":         round(_mean("ndcg_at_10"), 4),
+        "mean_mrr":                _mean_observed("mrr"),
+        "mean_ndcg_at_10":         _mean_observed("ndcg_at_10"),
         "mean_graded_ndcg_at_10":  _mean_v2("graded_ndcg_at_10"),
         # Grounding & Evidence
-        "mean_evidence_precision": round(_mean("evidence_precision"), 4),
-        "mean_evidence_recall":    round(_mean("evidence_recall"), 4),
+        "mean_evidence_precision": _mean_observed("evidence_precision"),
+        "mean_evidence_recall":    _mean_observed("evidence_recall"),
         "mean_facet_coverage":     _mean_observed("facet_coverage"),
         "mean_objective_coverage": _mean_v2("objective_coverage"),
         # Citation & Integrity
-        "mean_citation_precision": round(_mean("citation_precision"), 4),
-        "mean_citation_recall":    round(_mean("citation_recall"), 4),
+        "mean_citation_precision": _mean_observed("citation_precision"),
+        "mean_citation_recall":    _mean_observed("citation_recall"),
+        "mean_cited_paper_precision": _mean_v2("cited_paper_precision"),
+        "mean_cited_paper_recall": _mean_v2("cited_paper_recall"),
         "mean_citation_validity":  _mean_v2("citation_validity"),
         "mean_full_text_share":    _mean_v2("full_text_claim_share"),
         "mean_abstract_share":     _mean_v2("abstract_claim_share"),
         # Report quality
-        "mean_unsupported_claim_rate": round(_mean("unsupported_claim_rate"), 4),
+        "mean_unsupported_claim_rate": _mean_observed("unsupported_claim_rate"),
         "mean_contradiction_rate": _mean_v2("contradiction_rate_v2"),
         "mean_source_diversity":   round(_mean("source_diversity"), 2),
         # Infrastructure
@@ -502,21 +423,26 @@ async def _run_benchmark(
     print(f"  Total Duration:            {total_duration:.2f}s")
     print()
     print("  RETRIEVAL METRICS")
-    print(f"    Mean Recall@5:           {summary['mean_recall_at_5']:.3f}  ({summary['mean_recall_at_5']*100:.1f}%)")
-    print(f"    Mean Recall@10:          {summary['mean_recall_at_10']:.3f}  ({summary['mean_recall_at_10']*100:.1f}%)")
-    print(f"    Mean MRR:                {summary['mean_mrr']:.3f}")
-    print(f"    Mean NDCG@10:            {summary['mean_ndcg_at_10']:.3f}")
+    print(f"    Mean Recall@5:           {format_metric_value(summary['mean_recall_at_5'])}")
+    print(f"    Mean Recall@10:          {format_metric_value(summary['mean_recall_at_10'])}")
+    print(f"    Mean Precision@10:       {format_metric_value(summary['mean_precision_at_10'])}")
+    print(f"    Mean MRR:                {format_metric_value(summary['mean_mrr'], False)}")
+    print(f"    Mean NDCG@10:            {format_metric_value(summary['mean_ndcg_at_10'], False)}")
     print()
     print("  EVIDENCE & GROUNDING METRICS")
-    print(f"    Mean Evidence Precision: {summary['mean_evidence_precision']:.3f}  ({summary['mean_evidence_precision']*100:.1f}%)")
-    print(f"    Mean Evidence Recall:    {summary['mean_evidence_recall']:.3f}  ({summary['mean_evidence_recall']*100:.1f}%)")
-    print(f"    Mean Facet Coverage:     {format_metric_value(summary['mean_facet_coverage'])}")
+    print(f"    Mean Passage Precision:  {format_metric_value(summary['mean_evidence_precision'])}")
+    print(f"    Mean Passage Recall:     {format_metric_value(summary['mean_evidence_recall'])}")
+    facet_source = "summary and findings" if e2e else "titles and abstracts"
+    print(f"    Mean Facet Coverage:     {format_metric_value(summary['mean_facet_coverage'])}  ({facet_source})")
     print()
     print("  CITATION & REPORT QUALITY")
-    print(f"    Mean Citation Precision: {summary['mean_citation_precision']:.3f}  ({summary['mean_citation_precision']*100:.1f}%)")
-    print(f"    Mean Citation Recall:    {summary['mean_citation_recall']:.3f}  ({summary['mean_citation_recall']*100:.1f}%)")
-    print(f"    Mean Unsupported Claim:  {summary['mean_unsupported_claim_rate']:.3f}  ({summary['mean_unsupported_claim_rate']*100:.1f}%)")
-    print(f"    Mean Source Diversity:   {summary['mean_source_diversity']:.1f}  (distinct papers cited)")
+    print(f"    Cited paper precision:   {format_metric_value(summary['mean_cited_paper_precision'])}")
+    print(f"    Cited paper recall:      {format_metric_value(summary['mean_cited_paper_recall'])}")
+    print(f"    Supported links:         {format_metric_value(summary['mean_citation_precision'])}")
+    print(f"    Supported statements:    {format_metric_value(summary['mean_citation_recall'])}")
+    print(f"    Unsupported statements:  {format_metric_value(summary['mean_unsupported_claim_rate'])}")
+    source_kind = "cited" if e2e else "retrieved in top 10"
+    print(f"    Mean Source Diversity:   {summary['mean_source_diversity']:.1f}  (distinct papers {source_kind})")
     print()
     print("  INFRASTRUCTURE")
     print(f"    Mean PDF Success Rate:   {format_metric_value(summary['mean_pdf_success_rate'])}")

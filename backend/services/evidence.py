@@ -1070,7 +1070,9 @@ def _normalize_objective_items(
                 sub_q = getattr(obj, "sub_question", "") or getattr(obj, "query", "") or question
                 query = getattr(obj, "query", "") or sub_q
             dims = obj.get("comparison_dimensions", []) if isinstance(obj, dict) else obj.comparison_dimensions
-            items.append({"objective_id": oid, "label": label, "sub_question": sub_q, "query": query, "dimensions": dims})
+            sources = obj.get("source_targets", []) if isinstance(obj, dict) else obj.source_targets
+            items.append({"objective_id": oid, "label": label, "sub_question": sub_q, "query": query,
+                          "dimensions": dims, "named_source": label in sources})
         return items
 
     queries = sub_questions if sub_questions else [question]
@@ -1091,6 +1093,7 @@ def extract_and_verify_evidence_with_records(
     anchor_by_objective: Optional[Dict[str, Optional[Paper]]] = None,
     focus_dimensions: Optional[dict[str, list[str]]] = None,
     prior_evidence: Optional[list[EvidenceRecord]] = None,
+    anchor_confidence: str = "high",
 ) -> Tuple[
     List[Claim],
     List[Citation],
@@ -1131,22 +1134,38 @@ def extract_and_verify_evidence_with_records(
     anchors = anchor_by_objective or {}
 
     # Detect explicit single-paper named lookup (when full-text is available and no cross-study comparison)
-    from .query_planner import is_single_paper_lookup
+    from .query_planner import is_origin_lookup, is_single_paper_lookup
 
     _distinct_obj_anchors = {getattr(anchors.get(it["objective_id"]), "id", None) or anchor_paper_id for it in obj_items}
     _sole_anchor_id = next(iter(_distinct_obj_anchors)) if len(_distinct_obj_anchors) == 1 else None
     _sole_anchor_p = paper_map.get(_sole_anchor_id) if _sole_anchor_id else None
     _anchor_ft_count = sum(1 for r in getattr(vector_store, "records", []) if r.paper_id == _sole_anchor_id and getattr(r.passage, "source_kind", "pdf") == "pdf") if _sole_anchor_id else 0
-    single_paper_strict = bool(
-        _sole_anchor_p
+    # A known original can still supply abstract evidence. A derivative
+    # paper cannot substitute for it when acquisition is incomplete.
+    origin_scoped = bool(
+        is_origin_lookup(question) and anchor_confidence == "high"
+        and anchor_paper_id in paper_map and len(obj_items) == 1
+    )
+    if origin_scoped:
+        _sole_anchor_id = anchor_paper_id
+    single_paper_strict = origin_scoped or bool(
+        anchor_confidence == "high"
+        and _sole_anchor_p
         and not getattr(_sole_anchor_p, "is_abstract_only", False)
         and _anchor_ft_count >= 3
         and is_single_paper_lookup(question)
     )
 
+    named_sources = {it["objective_id"]: it["label"] for it in obj_items if it.get("named_source")}
+
     def paper_in_scope(paper_id: str, objective_id: str) -> bool:
+        paper = paper_map.get(paper_id)
+        if not paper or paper.is_background:
+            return False
         if single_paper_strict:
             return paper_id == _sole_anchor_id
+        if objective_id in named_sources:
+            return bool(re.search(rf"(?<!\w){re.escape(named_sources[objective_id])}(?![\w-])", paper.title, re.I))
         assigned = getattr(paper_map.get(paper_id), "objective_ids", None) or []
         return not scoped_comparison or not assigned or objective_id in assigned
 
@@ -1172,6 +1191,8 @@ def extract_and_verify_evidence_with_records(
             continue
         sub_q = item["sub_question"]
         obj_anchor = anchors.get(obj_id)
+        if origin_scoped:
+            obj_anchor = paper_map.get(anchor_paper_id)
         obj_anchor_id = getattr(obj_anchor, "id", None) or anchor_paper_id
         obj_query = str(item.get("query") or "").strip()
         if scoped_comparison:
@@ -1181,7 +1202,28 @@ def extract_and_verify_evidence_with_records(
         hybrid_search = getattr(vector_store, "search_hybrid", None)
 
         chosen_passages: list[tuple[PassageRecord, float]] = []
-        if obj_anchor_id:
+        # A full direct result list used to suppress every focused query.
+        # On retry reserve slots for gaps first, round-robin by dimension.
+        focus = (focus_dimensions or {}).get(obj_id, [])
+        if focus and hybrid_search:
+            groups = []
+            for dimension in focus:
+                terms = _DIMENSION_SEARCH_TERMS.get(dimension, dimension.replace("_", " "))
+                groups.append(hybrid_search(
+                    f"{item['label']} {terms}", top_k=per_obj_passages_k, paper_id=obj_anchor_id,
+                    dense_top_k=16, bm25_top_k=16, rerank_top_k=12,
+                ))
+            seen_hits = set()
+            for rank in range(per_obj_passages_k):
+                for hits in groups:
+                    if rank >= len(hits) or len(chosen_passages) >= per_obj_passages_k:
+                        continue
+                    rec, score = hits[rank]
+                    key = (rec.paper_id, rec.passage.id)
+                    if key not in seen_hits and paper_in_scope(rec.paper_id, obj_id):
+                        seen_hits.add(key)
+                        chosen_passages.append((rec, score))
+        if obj_anchor_id and len(chosen_passages) < per_obj_passages_k:
             anchor_limit = per_obj_passages_k if single_paper_strict else min(5, per_obj_passages_k)
             if scoped_comparison and hybrid_search:
                 paper_name = obj_anchor.title.split(":", 1)[0] if obj_anchor else retrieval_query
@@ -1191,7 +1233,7 @@ def extract_and_verify_evidence_with_records(
                     dense_top_k=16, bm25_top_k=16, rerank_top_k=10,
                 )
                 by_passage_id = {rec.passage.id: (rec, sc) for rec, sc in direct_hits}
-                dimensions = (focus_dimensions or {}).get(obj_id, item["dimensions"])
+                dimensions = [] if focus else item["dimensions"]
                 if dimensions and len(by_passage_id) < anchor_limit:
                     for dimension in dimensions:
                         dim_query = _DIMENSION_SEARCH_TERMS.get(dimension, dimension.replace("_", " "))
@@ -1210,7 +1252,7 @@ def extract_and_verify_evidence_with_records(
             if not anchor_scored:
                 anchor_records = [r for r in getattr(vector_store, "records", []) if r.paper_id == obj_anchor_id][:anchor_limit]
                 anchor_scored = [(r, 0.8) for r in anchor_records]
-            chosen_passages.extend(anchor_scored)
+            chosen_passages.extend(anchor_scored[:per_obj_passages_k - len(chosen_passages)])
 
         if scoped_comparison and not single_paper_strict and hybrid_search and len(chosen_passages) < per_obj_passages_k:
             matched = next((p for p in papers if p.id != obj_anchor_id and obj_id in (p.objective_ids or [])), None)
@@ -1221,17 +1263,19 @@ def extract_and_verify_evidence_with_records(
         if len(chosen_passages) < per_obj_passages_k and not single_paper_strict:
             search = hybrid_search or vector_store.search
             retrieved_candidates = search(retrieval_query, top_k=per_obj_passages_k * (2 if scoped_comparison else 1))
-            chosen_ids = {r.passage.id for r, _ in chosen_passages}
+            chosen_ids = {(r.paper_id, r.passage.id) for r, _ in chosen_passages}
             for rec, score in retrieved_candidates:
                 if len(chosen_passages) >= per_obj_passages_k:
                     break
-                if rec.passage.id not in chosen_ids and paper_in_scope(rec.paper_id, obj_id):
+                if (rec.paper_id, rec.passage.id) not in chosen_ids and paper_in_scope(rec.paper_id, obj_id):
                     chosen_passages.append((rec, score))
-                    chosen_ids.add(rec.passage.id)
+                    chosen_ids.add((rec.paper_id, rec.passage.id))
 
         seen_p_texts: set[str] = set()
         sub_passages: list[tuple[PassageRecord, float]] = []
         for rec, sc in chosen_passages:
+            if not paper_in_scope(rec.paper_id, obj_id):
+                continue
             norm_p = re.sub(r"\s+", " ", clean_hyphenated_breaks(rec.passage.text)).strip().lower()
             if norm_p not in seen_p_texts:
                 seen_p_texts.add(norm_p)
@@ -1239,22 +1283,22 @@ def extract_and_verify_evidence_with_records(
                 obj_paper_sets[obj_id].add(rec.paper_id)
 
         # Ensure structured table / appendix / section-named / explicit non-reporting passages aren't dropped by dense retrieval cutoff
-        existing_rec_ids = {r.passage.id for r, _ in sub_passages}
+        existing_rec_ids = {(r.paper_id, r.passage.id) for r, _ in sub_passages}
         q_blob_low = f"{question} {retrieval_query}"
         q_has_table_or_app = bool(re.search(
-            r"\b(?:table|appendix|section\s+\d+(?:\.\d+)?|parameters?|layers?|steps?|gpus?|masked|mask|bleu|flops|footnote|f1|accuracy|energy|kwh|runtime|remission|cohort|study|paper)\b",
+            r"\b(?:table|appendix|section\s+\d+(?:\.\d+)?|parameters?|layers?|steps?|gpus?|masked|mask|bleu|flops|footnote|f1|accuracy|energy|kwh|runtime|remission|cohort|study)\b",
             q_blob_low,
             re.I,
         ))
-        q_specific_toks = [
+        q_specific_toks = {
             t for t in re.findall(r"[a-z0-9]+", q_blob_low.lower())
             if len(t) >= 4 and t not in {"what", "when", "where", "which", "does", "with", "from", "that", "have", "were", "used", "give", "cite", "paper", "original"}
-        ]
+        }
         q_sec_nums = set(re.findall(r"\bsection\s+(\d+(?:\.\d+)?)\b", q_blob_low, re.I))
         q_tbl_nums = set(re.findall(r"\btable\s+(\d+)\b", q_blob_low, re.I))
         if q_has_table_or_app or q_sec_nums or q_tbl_nums:
             for vs_rec in getattr(vector_store, "records", []):
-                if vs_rec.passage.id in existing_rec_ids or not paper_in_scope(vs_rec.paper_id, obj_id):
+                if (vs_rec.paper_id, vs_rec.passage.id) in existing_rec_ids or not paper_in_scope(vs_rec.paper_id, obj_id):
                     continue
                 vs_sec = (getattr(vs_rec.passage, "section", "") or "").lower()
                 vs_sec_num = str(getattr(vs_rec.passage, "section_number", "") or "").strip()
@@ -1272,7 +1316,8 @@ def extract_and_verify_evidence_with_records(
                     or tok_hits >= 3
                 ):
                     sub_passages.append((vs_rec, max(0.35, rel_threshold)))
-                    existing_rec_ids.add(vs_rec.passage.id)
+                    existing_rec_ids.add((vs_rec.paper_id, vs_rec.passage.id))
+                    obj_paper_sets[obj_id].add(vs_rec.paper_id)
 
         sub_passages = _reconstruct_split_table_passages(sub_passages)
         obj_passage_counts[obj_id] = len(sub_passages)
@@ -1310,6 +1355,8 @@ def extract_and_verify_evidence_with_records(
                 )
             )
             tbl_rows_parsed: list[dict[str, Any]] = []
+            if is_table_passage and origin_scoped and not (item["dimensions"] or q_has_table_or_app):
+                continue
             if is_table_passage:
                 cap_cur = _TABLE_CAP_LINE_RE.match(first_ln_p)
                 t_ctx = table_context_by_paper.get((rec.paper_id, str(cap_cur.group(1)).upper()), {}) if cap_cur else {}
@@ -1358,7 +1405,7 @@ def extract_and_verify_evidence_with_records(
                                 continue
                             if requested_ranked_metrics:
                                 t_row["ranked_cell"] = c
-                            unit_part = c["unit"] if c["unit"] == "%" else (f" {c['unit']}" if c.get("unit") and c["unit"] != "score" else "")
+                            unit_part = c["unit"] if c["unit"] in ("%", "x", "×") else (f" {c['unit']}" if c.get("unit") and c["unit"] != "score" else "")
                             ds_part = f" on {c['dataset']}" if c.get("dataset") else ""
                             cell_parts.append(f"{c['value']}{unit_part} {c['metric']}{ds_part}")
                             if c.get("column_header"):
@@ -1621,10 +1668,19 @@ def extract_and_verify_evidence_with_records(
             rec_p = paper_map.get(c["record"].paper_id)
             obj_anchor = anchors.get(c["objective_id"])
             is_anc = c["record"].paper_id == (getattr(obj_anchor, "id", None) or anchor_paper_id)
+            relevance_query = c["relevance_query"]
+            # Rerank a focused retry against the requested aspect, too.
+            # Repeating the original broad query rejects the same evidence.
+            focused = (focus_dimensions or {}).get(c["objective_id"], [])
+            if focused and is_anc:
+                observed = evidence_dimensions(c["sentence"])
+                matching = [DIMENSION_LABELS[d] for d in focused if d in observed and d in DIMENSION_LABELS]
+                if matching:
+                    relevance_query = f"{c['objective_label']} {' '.join(matching)}"
             if is_anc and rec_p:
-                rel_pairs.append([c["relevance_query"], f"{rec_p.title}: {c['sentence']}"])
+                rel_pairs.append([relevance_query, f"{rec_p.title}: {c['sentence']}"])
             else:
-                rel_pairs.append([c["relevance_query"], c["sentence"]])
+                rel_pairs.append([relevance_query, c["sentence"]])
         try:
             raw_rel = reranker.predict(rel_pairs, batch_size=32)
             rel_scores = [1.0 / (1.0 + math.exp(-float(s))) for s in raw_rel]
@@ -1816,6 +1872,8 @@ def extract_and_verify_evidence_with_records(
         paper = papers_by_canonical.get(old.paper_id)
         if paper is None or old.verdict != "verified" or old.objective_id not in sub_questions_by_id:
             continue
+        if not paper_in_scope(paper.id, old.objective_id):
+            continue
         record = next((r for r in vector_store.records if r.paper_id == paper.id
                        and (old.page is None or r.passage.page == old.page)
                        and (not old.document_hash or old.document_hash == r.passage.document_hash)
@@ -1889,7 +1947,7 @@ def extract_and_verify_evidence_with_records(
                 break
             idx_r += 1
     else:
-        for cand_it in sorted(best_per_quote.values(), key=lambda x: x["_rank_key"], reverse=True):
+        for cand_it in next(iter(by_obj_verified.values()), []):
             gk = (cand_it["paper"].canonical_id or cand_it["paper"].id, normalize_text_for_match(cand_it["claim_text"]))
             if gk not in seen_global_claims:
                 seen_global_claims.add(gk)
