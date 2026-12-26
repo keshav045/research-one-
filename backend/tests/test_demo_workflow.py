@@ -43,7 +43,8 @@ async def test_exact_paper_stops_only_the_quick_search(monkeypatch, depth, expec
     monkeypatch.setattr(search, "_fetch_arxiv_query", fetch)
     with search.retrieval_session():
         await search.retrieve_papers(
-            _EXAMPLE, depth, [ResearchSource.ARXIV], custom_queries=["transformer network"],
+            "What is the Transformer architecture introduced in Attention Is All You Need?",
+            depth, [ResearchSource.ARXIV], custom_queries=["transformer network"],
             title_guesses=["Attention Is All You Need"], question_type="factual_lookup",
         )
     assert len(calls) == expected_calls

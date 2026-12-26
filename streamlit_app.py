@@ -511,7 +511,7 @@ def _run_pipeline_worker(job_id: str) -> None:
         loop.close()
 
 
-_EXAMPLE = "What is the Transformer architecture introduced in Attention Is All You Need?"
+_EXAMPLE = "Which paper introduced deep residual learning (ResNet) and skip connections, and how did it address the degradation problem in very deep neural networks?"
 _STATUS = {
     "completed": "Complete",
     "completed_with_warnings": "Complete with limitations",
